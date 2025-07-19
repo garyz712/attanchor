@@ -1,0 +1,223 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from tqdm import tqdm
+from datasets import load_dataset
+from PIL import Image
+from IPython.display import display
+from transformers import LlavaForConditionalGeneration, AutoProcessor
+import traceback
+import random
+import numpy as np
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from utils import *
+from transformers import TrainingArguments, Trainer, default_data_collator
+import os
+import argparse
+import sys
+import re
+
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--name', help='name of trainning save dir of')
+args = parser.parse_args()
+
+if args.name is None:
+    print("Please provide the trainning save dir by --name [name]")
+    exit()    
+
+from_checkpoint = False
+
+max_samples = 102000
+today_dir = args.name
+epochs = 10
+
+log_file = open(today_dir+"/printout.txt", "w")
+sys.stdout = Tee(sys.__stdout__, log_file)
+
+if (from_checkpoint):
+    # disabled for now
+
+    # pretained_path = None
+
+    # # Load the full merged model (LoRA already merged into base)
+    # model = LlavaForConditionalGeneration.from_pretrained(
+    #     pretained_path,
+    #     torch_dtype=torch.float16,
+    #     device_map="cuda",
+    # )
+    pass
+    
+else:
+
+    model_id = "bczhou/tiny-llava-v1-hf"
+
+    # Load the modified model
+    model = CustomLlavaForConditionalGeneration.from_pretrained(
+        model_id,
+        torch_dtype=torch.float16,
+        device_map="cuda:0"
+    )
+
+
+    processor = AutoProcessor.from_pretrained(model_id)
+    processor.patch_size = model.config.vision_config.patch_size
+    print("✓ Tiny‑LLaVA loaded in FP16 on A100")
+
+    model.set_token_mixer_processor(processor)
+
+
+### Trainning
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║ 4. PEFT LoRA configuration (text‑side only)                      ║
+# ╚══════════════════════════════════════════════════════════════════╝
+
+# Allow LoRA to update only projector / language layers
+target_modules = [
+    "q_proj","k_proj","v_proj","o_proj",         # attention (LLM)
+    "gate_proj","up_proj","down_proj",            # FFN (LLM)
+    "mlp.fc1", "mlp.fc2",                         # FFN (ViT)
+    # Multimodal projector layers
+    "multi_modal_projector.linear_1",
+    "multi_modal_projector.linear_2",
+]
+
+# 2. ***patch the flag***
+model.config.is_encoder_decoder = False          # <- crucial line
+
+# model = prepare_model_for_kbit_training(model)
+lora_cfg = LoraConfig(
+    r=128, # TODO
+    lora_alpha=256, # TODO
+    lora_dropout=0.05,
+    bias="none",
+    task_type="CAUSAL_LM",
+    target_modules=target_modules,
+)
+
+model = get_peft_model(model, lora_cfg)
+model.print_trainable_parameters()
+# 2 – double‑check the special token id once
+model.config.image_token_index = processor.tokenizer.convert_tokens_to_ids("<image>")
+
+# load_data = asyncio.run(load_llava_instruct_150k(
+#     processor=processor,
+#     max_samples=max_samples,
+#     seed=42,
+#     num_samples_to_show=3,
+#     batch_size=10
+# ))
+
+load_data = load_llava_instruct_150k_local(
+    processor=processor,
+    max_samples=max_samples,
+    seed=42,
+    num_samples_to_show=3,
+    image_dir = "../coco/train2017/"
+)
+
+
+split_ratio = 0.98
+train_data = load_data[:int(len(load_data)*split_ratio)]
+test_data = load_data[int(len(load_data)*split_ratio):]
+
+print("dataset loaded")
+print("train_data:", len(train_data))
+print("test_data:", len(test_data))
+print("***********************************************\n\n")
+
+
+
+# Example BLEU calculation
+example_predictions = ["Cat is on mat"]
+example_references = [["The cat is sitting on the mat"]]
+example_predictions = [text.lower() for text in example_predictions]
+example_references = [[ref.lower() for ref in refs] for refs in example_references]
+nltk_bleu = sentence_bleu(
+    references=[ref[0].split() for ref in example_references],
+    hypothesis=example_predictions[0].split(),
+    weights=(0.5, 0.5),
+    smoothing_function=SmoothingFunction().method1
+)
+print(f"Example BLEU Score: {nltk_bleu:.4f}")  # Should be ~0.2727
+
+# Load validation data (raw dataset, not load_unsloth_mini)
+# val_data = load_dataset(
+#     "liuhaotian/LLaVA-Instruct-150K",
+#     split="train",  # Use train split as validation (adjust if needed)
+#     streaming=True
+# ).shuffle(seed=126)  # Limit to 100 samples
+
+
+# Compute validation BLEU
+torch.cuda.empty_cache()
+bleu_score = compute_bleu(
+    model=model,
+    processor=processor,
+    val_data=test_data[:min(len(test_data), 2)],
+    max_new_tokens=64,
+    do_sample=False
+)
+print(f"Validation BLEU Score before LORA fine tuning: {bleu_score:.4f}")
+
+
+os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+os.environ["TORCH_USE_CUDA_DSA"] = "1"
+
+# Clear GPU memory
+torch.cuda.empty_cache()
+
+training_args = TrainingArguments(
+    output_dir="tinyllava-lora/"+today_dir,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    optim="adamw_torch",#paged_adamw_8bit
+    num_train_epochs=epochs,  # Increased for demonstration
+    learning_rate=1e-4,
+    lr_scheduler_type="cosine",
+    warmup_ratio = 0.03,
+    fp16=False,
+    bf16=True, #False
+    max_grad_norm =1.0,
+    logging_steps=10,
+    save_steps=1000,
+    save_total_limit=None,
+    report_to="none",
+    remove_unused_columns=False,
+    eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+    per_device_eval_batch_size=1, # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+)
+
+# Create collator with tokenizer's pad token ID
+collator = CustomDataCollator(pad_token_id=processor.tokenizer.pad_token_id)
+
+
+
+trainer = CustomTrainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_data,
+    eval_dataset=test_data,  # Use a subset of training data for evaluation (or replace with val_data)
+    data_collator=collator,
+    val_data=test_data,  # Pass the validation dataset
+    processor=processor,  # Pass the processor
+)
+
+# Train the model
+trainer.train()
+
+peft_path = "tinyllava-lora/" + today_dir
+trainer.save_model(peft_path)          # LoRA adapters only
+
+# merge LoRA into the base weights for standalone inference
+merged_model = model.merge_and_unload()
+merged_path  = "tinyllava-lora/"+today_dir+"/merged"
+merged_model.save_pretrained(merged_path)
+processor.save_pretrained(merged_path)
+
+print("🚀 All done – fine‑tuned Tiny‑LLaVA saved to:", merged_path)
+
+
+
+
