@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from IPython.display import display
 from datasets import load_dataset
 import nltk
+import re
 nltk.download('punkt')
 
 class Tee:
@@ -40,6 +41,7 @@ class Tee:
 class TokenMixer(nn.Module):
     def __init__(self):
         super().__init__()
+        self.similarity_threshold = 0.1
 
     def forward(
         self,
@@ -53,7 +55,6 @@ class TokenMixer(nn.Module):
         projector,
         llama_hidden_size=2048,
         use_permutation=True, # TODO adjust this to debug
-        similarity_threshold=0.1, #TODO text and image embed may not be directly comparable
     ):
         """
         Reorders input tokens and labels based on cosine similarity between 2048-D embeddings.
@@ -77,10 +78,6 @@ class TokenMixer(nn.Module):
             new_attention_mask: [batch, new_seq_len]
             new_labels: [batch, new_seq_len] (None during inference)
         """
-
-
-
-
 
         if (not use_permutation):
             bsz = input_ids.size(0)
@@ -174,18 +171,14 @@ class TokenMixer(nn.Module):
                 groups = [[] for _ in range(txt_embeds.size(0))]
                 unassigned_images = []
                 for img_idx, (txt_idx, sim_score) in enumerate(zip(assign, max_sim)):
-                    if sim_score >= similarity_threshold:
+                    if sim_score >= self.similarity_threshold:
                         groups[txt_idx].append(img_embeds[b, img_idx])
                     else:
                         unassigned_images.append(img_embeds[b, img_idx])
 
-
-
-
                 unassigned_images = torch.stack(unassigned_images) if unassigned_images else torch.tensor([], device=input_ids.device, dtype=img_embeds.dtype)
                 num_txt = txt_embeds.size(0)
                 txt_labels = torch.full((num_txt,), -100, dtype=torch.long, device=input_ids.device)
-
 
 
             reordered, lab = [], []
@@ -248,6 +241,7 @@ class TokenMixer(nn.Module):
         return pad_seq, pad_att, pad_lab
 
 
+
 def get_target_models(model):
     patterns = [
       re.compile(r".*language_model\.layers\.\d+\.self_attn\.(q|k|v|o)_proj$"),
@@ -262,6 +256,10 @@ def get_target_models(model):
             matched.append(name)
     return matched
 
+def check_trainable_parameters(model):
+    print("Checking trainable parameters for permutation_net:")
+    for name, param in model.named_parameters():
+        print(f"{name}: requires_grad={param.requires_grad}")
 
 
 
@@ -271,7 +269,7 @@ class CustomLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         self.token_mixer = TokenMixer()
         self.processor = None
     
-    def set_token_mixer_processor(processor):
+    def set_token_mixer_processor(self, processor):
         self.processor = processor
 
 
@@ -441,6 +439,8 @@ async def fetch_image(session, url):
             return Image.open(BytesIO(content)).convert("RGB")
     except Exception as e:
         raise ValueError(f"Image fetch failed: {e}")
+
+
 
 def load_llava_instruct_150k_local(max_samples=8000, seed=42, num_samples_to_show=3, processor=None, image_dir="coco/train2017/"):
 
@@ -727,108 +727,43 @@ def compute_bleu(model, processor, val_data, max_new_tokens=64, do_sample=False,
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing BLEU"):
-    # Extract preprocessed components
-        input_ids = sample["input_ids"]  # Tokenized conversation (prompt + answer + EOS)
-        attention_mask = sample["attention_mask"]
-        pixel_values = sample["pixel_values"]  # Preprocessed image tensor
-        labels = sample["labels"]  # Token IDs with prompt masked
+        # Mimic compare_infer_results input processing
+        img = sample["images"][0]  # Use first image, as in compare_infer_results
+        parts = sample["messages"][0]["content"]  # User message content
 
-        # Set processor patch size (as in original code)
+        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
+        has_image = any(p["type"] == "image" for p in parts)
+
+        # Start with <image> if present, then append text parts
+        question = "<image> " if has_image else ""
+        question += " ".join(text_parts).strip()
+
+        gt_answer = next(
+            c["text"] for m in sample["messages"]
+            if m["role"] == "assistant"
+            for c in m["content"] if c["type"] == "text"
+        ).strip()
+
         processor.patch_size = 14
 
-        # ------------- 1. Extract question and ground-truth answer ----------------
-        # Decode input_ids to reconstruct the full conversation
-        full_convo = processor.tokenizer.decode(input_ids, skip_special_tokens=False)
+        question = question + "\nASSISTANT:"
 
-        # Split into prompt and answer based on "ASSISTANT:" marker
-        # From load_llava_instruct_150k, prompt = user_text + "\nASSISTANT:"
-        try:
-            prompt, gt_answer = full_convo.split("ASSISTANT:", 1)
-            prompt = prompt.strip()
-            gt_answer = gt_answer.strip()
-            # Remove EOS token from gt_answer if present
-            if gt_answer.endswith(processor.tokenizer.eos_token):
-                gt_answer = gt_answer[: -len(processor.tokenizer.eos_token)].strip()
-        except ValueError:
-            print(f"Skipping sample: Could not split conversation: {full_convo}")
-            continue
+        # Prepare input
+        inputs = processor(
+            text=question,
+            images=img,
+            return_tensors="pt",
+            padding=True,
+            truncation=True
+        ).to(model.device)
 
-        # Verify prompt contains <image> placeholder
-        if "<image>" not in prompt:
-            print(f"Skipping sample: No <image> placeholder in prompt: {prompt}")
-            continue
-
-        # Alternative: Extract gt_answer from labels (unmasked tokens)
-        # label_tokens = [t for t in labels if t != IGNORE]
-        # gt_answer_alt = processor.tokenizer.decode(label_tokens, skip_special_tokens=True).strip()
-
-        # ------------- 2. Prepare input for model ----------------
-        # Reuse preprocessed inputs if compatible with model
-        inputs = {
-            "input_ids": input_ids.unsqueeze(0),  # Add batch dimension
-            "attention_mask": attention_mask.unsqueeze(0),
-            "pixel_values": pixel_values.unsqueeze(0),
-        }
-
-        # Move inputs to model device
-        inputs = {k: v.to(model.device) for k, v in inputs.items()}
-
-        # Get reordered embeddings from token_mixer
-        with torch.no_grad():
-            inputs_embeds, new_attention_mask, _ = model.token_mixer(
-                pixel_values=inputs["pixel_values"],
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-                labels=None,
-                tokenizer=processor.tokenizer,
-                language_model_embedding=model.get_input_embeddings(),
-                vision_tower=model.vision_tower,
-                projector=model.multi_modal_projector,
-                llama_hidden_size=2048
-            )
-
-        # Manual token-by-token generation
-        generated_tokens = []
-        current_embeds = inputs_embeds
-        current_attention_mask = new_attention_mask
-        past_key_values = None
-
-        for step in range(max_new_tokens):
-            with torch.no_grad():
-                outputs = model(
-                    inputs_embeds=current_embeds[:, -1:, :] if step > 0 else current_embeds,
-                    attention_mask=current_attention_mask,
-                    past_key_values=past_key_values,
-                    use_cache=True
-                )
-                logits = outputs.logits
-                past_key_values = outputs.past_key_values
-
-            next_token_logits = logits[:, -1, :]
-            if do_sample:
-                scaled_logits = next_token_logits / temperature
-                probs = F.softmax(scaled_logits, dim=-1)
-                sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-                cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                sorted_indices_to_remove = cumulative_probs > top_p
-                sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                sorted_indices_to_remove[..., 0] = False
-                probs[sorted_indices_to_remove] = 0
-                probs = probs / probs.sum(dim=-1, keepdim=True)
-                next_token = torch.multinomial(probs, num_samples=1)
-            else:
-                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
-
-            generated_tokens.append(next_token.item())
-            if next_token.item() == processor.tokenizer.eos_token_id:
-                break
-
-            next_token_embed = model.get_input_embeddings()(next_token)
-            current_embeds = torch.cat([current_embeds, next_token_embed], dim=1)
-            current_attention_mask = torch.cat(
-                [current_attention_mask, torch.ones_like(next_token, dtype=torch.long, device=model.device)],
-                dim=1
-            )
+        generated_tokens = model.generate(
+            processor = processor,
+            pixel_values=inputs["pixel_values"],
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs["attention_mask"],
+            max_new_tokens=max_new_tokens
+        )
 
         # Decode generated tokens
         generated_text = processor.tokenizer.decode(generated_tokens, skip_special_tokens=True).lower().strip()
@@ -856,52 +791,33 @@ def compute_bleu(model, processor, val_data, max_new_tokens=64, do_sample=False,
     return avg_bleu
 
 
+
+
 class CustomTrainer(Trainer):
     def __init__(self, *args, val_data=None, processor=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.val_data = val_data
         self.processor = processor
-        self.bad_batches = 0
 
-    def training_step(self, model, inputs, _num_items=None):
-        """
-        Forward + backward for one batch, but skip the update if the
-        loss becomes NaN/Inf.  Keeps the rest of Trainer unchanged.
-        """
-        loss = super().training_step(model, inputs)
-
-        # loss is a scalar tensor returned by HF Trainer
-        if not torch.isfinite(loss):
-            self.bad_batches += 1
-            step = self.state.global_step
-            print(f"⚠️  Non‑finite loss at step {step} — batch skipped "
-                  f"(total skipped: {self.bad_batches})")
-
-            # clean up to avoid stale gradients
-            model.zero_grad(set_to_none=True)
-
-            # return a finite dummy so Trainer can keep running
-            dummy_loss = torch.tensor(0.0, dtype=loss.dtype, device=loss.device)
-            return dummy_loss
-
-        return loss
-
-    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval", max_eval_len = 10):
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
         # Call the parent evaluate method to compute standard metrics (e.g., loss)
         metrics = super().evaluate(eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix)
 
-        # # Compute BLEU score on validation data
-        # if self.val_data is not None:
-        #     bleu_score = compute_bleu(
-        #         model=self.model,
-        #         processor=self.processor,
-        #         val_data=self.val_data[:min(len(self.val_data), max_eval_len)],
-        #         max_new_tokens=64,
-        #         do_sample=False
-        #     )
-        #     metrics[f"{metric_key_prefix}_bleu"] = bleu_score
-        #     self.log(metrics)
+        # Compute BLEU score on validation data
+        if self.val_data is not None:
+            bleu_score = compute_bleu(
+                model=self.model,
+                processor=self.processor,
+                val_data=self.val_data,
+                max_new_tokens=64,
+                do_sample=False
+            )
+            metrics[f"{metric_key_prefix}_bleu"] = bleu_score
+            self.log(metrics)
+
         return metrics
+
+        
 
 from torch.utils.data import DataLoader
 from tqdm import tqdm

@@ -15,12 +15,16 @@ from transformers import TrainingArguments, Trainer, default_data_collator
 import os
 import argparse
 import sys
+from pathlib import Path
 import re
+from datasets import config
 
-
+# Set cache directory for datasets
+config.HF_DATASETS_CACHE = "../hf_cache"
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--name', help='name of trainning save dir of')
+parser.add_argument('--no_log', action="store_true", help='log all printout to printout.txt')
 args = parser.parse_args()
 
 if args.name is None:
@@ -31,10 +35,16 @@ from_checkpoint = False
 
 max_samples = 102000
 today_dir = args.name
-epochs = 10
+epochs = 2
+metric_data_max_size = 20
+similarity_threshold = 0.1
 
-log_file = open(today_dir+"/printout.txt", "w")
-sys.stdout = Tee(sys.__stdout__, log_file)
+if (not args.no_log):
+    # Create parent directories if needed
+    Path('tinyllava-lora/'+today_dir).mkdir(parents=True, exist_ok=True)
+
+    log_file = open('tinyllava-lora/'+today_dir+"/printout.txt", "a")
+    sys.stdout = Tee(sys.__stdout__, log_file)
 
 if (from_checkpoint):
     # disabled for now
@@ -57,7 +67,7 @@ else:
     model = CustomLlavaForConditionalGeneration.from_pretrained(
         model_id,
         torch_dtype=torch.float16,
-        device_map="cuda:0"
+        device_map="cuda"
     )
 
 
@@ -68,28 +78,20 @@ else:
     model.set_token_mixer_processor(processor)
 
 
-### Trainning
-# ╔══════════════════════════════════════════════════════════════════╗
-# ║ 4. PEFT LoRA configuration (text‑side only)                      ║
-# ╚══════════════════════════════════════════════════════════════════╝
+model.token_mixer.similarity_threshold = similarity_threshold
 
-# Allow LoRA to update only projector / language layers
-target_modules = [
-    "q_proj","k_proj","v_proj","o_proj",         # attention (LLM)
-    "gate_proj","up_proj","down_proj",            # FFN (LLM)
-    "mlp.fc1", "mlp.fc2",                         # FFN (ViT)
-    # Multimodal projector layers
-    "multi_modal_projector.linear_1",
-    "multi_modal_projector.linear_2",
-]
+#########################################################
+
+target_modules = get_target_models(model)
+print(target_modules)
 
 # 2. ***patch the flag***
 model.config.is_encoder_decoder = False          # <- crucial line
 
-# model = prepare_model_for_kbit_training(model)
+model = prepare_model_for_kbit_training(model)
 lora_cfg = LoraConfig(
-    r=128, # TODO
-    lora_alpha=256, # TODO
+    r=8, # TODO
+    lora_alpha=16, # TODO
     lora_dropout=0.05,
     bias="none",
     task_type="CAUSAL_LM",
@@ -98,8 +100,12 @@ lora_cfg = LoraConfig(
 
 model = get_peft_model(model, lora_cfg)
 model.print_trainable_parameters()
-# 2 – double‑check the special token id once
+# 2 – double‑check the special token id once
 model.config.image_token_index = processor.tokenizer.convert_tokens_to_ids("<image>")
+
+
+#########################################################
+
 
 # load_data = asyncio.run(load_llava_instruct_150k(
 #     processor=processor,
@@ -118,7 +124,7 @@ load_data = load_llava_instruct_150k_local(
 )
 
 
-split_ratio = 0.98
+split_ratio = 0.96
 train_data = load_data[:int(len(load_data)*split_ratio)]
 test_data = load_data[int(len(load_data)*split_ratio):]
 
@@ -128,6 +134,12 @@ print("test_data:", len(test_data))
 print("***********************************************\n\n")
 
 
+# Load validation data (raw dataset, not load_llava_instruct_150k_local)
+metric_data = load_dataset(
+    "unsloth/llava-instruct-mix-vsft-mini",
+    split="test",  # Use train split as validation (adjust if needed)
+    streaming=False
+).shuffle(seed=126).select(range(metric_data_max_size))  
 
 # Example BLEU calculation
 example_predictions = ["Cat is on mat"]
@@ -140,26 +152,21 @@ nltk_bleu = sentence_bleu(
     weights=(0.5, 0.5),
     smoothing_function=SmoothingFunction().method1
 )
-print(f"Example BLEU Score: {nltk_bleu:.4f}")  # Should be ~0.2727
-
-# Load validation data (raw dataset, not load_unsloth_mini)
-# val_data = load_dataset(
-#     "liuhaotian/LLaVA-Instruct-150K",
-#     split="train",  # Use train split as validation (adjust if needed)
-#     streaming=True
-# ).shuffle(seed=126)  # Limit to 100 samples
+print(f"Example BLEU Score: {nltk_bleu:.4f}, Should be ~0.2727")
 
 
-# Compute validation BLEU
+
+# test running validation BLEU
 torch.cuda.empty_cache()
 bleu_score = compute_bleu(
     model=model,
     processor=processor,
-    val_data=test_data[:min(len(test_data), 2)],
+    val_data=metric_data,
     max_new_tokens=64,
     do_sample=False
 )
-print(f"Validation BLEU Score before LORA fine tuning: {bleu_score:.4f}")
+print(f"Test Sample BLEU Score: {bleu_score:.4f}")
+
 
 
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
@@ -172,24 +179,24 @@ training_args = TrainingArguments(
     output_dir="tinyllava-lora/"+today_dir,
     per_device_train_batch_size=4,
     gradient_accumulation_steps=4,
-    optim="adamw_torch",#paged_adamw_8bit
+    optim="paged_adamw_8bit",
     num_train_epochs=epochs,  # Increased for demonstration
     learning_rate=1e-4,
     lr_scheduler_type="cosine",
     warmup_ratio = 0.03,
-    fp16=False,
-    bf16=True, #False
-    max_grad_norm =1.0,
+    fp16=True,
+    bf16=False,
     logging_steps=10,
-    save_steps=1000,
+    save_steps=8000,
     save_total_limit=None,
     report_to="none",
     remove_unused_columns=False,
     eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
     per_device_eval_batch_size=1, # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+    weight_decay=1e-3,
 )
 
-# Create collator with tokenizer's pad token ID
+# Create collator with tokenizer’s pad token ID
 collator = CustomDataCollator(pad_token_id=processor.tokenizer.pad_token_id)
 
 
@@ -200,10 +207,11 @@ trainer = CustomTrainer(
     train_dataset=train_data,
     eval_dataset=test_data,  # Use a subset of training data for evaluation (or replace with val_data)
     data_collator=collator,
-    val_data=test_data,  # Pass the validation dataset
+    val_data=metric_data,  # Pass the validation dataset
     processor=processor,  # Pass the processor
 )
 
+print("*************Start Trainning*************")
 # Train the model
 trainer.train()
 
@@ -217,7 +225,4 @@ merged_model.save_pretrained(merged_path)
 processor.save_pretrained(merged_path)
 
 print("🚀 All done – fine‑tuned Tiny‑LLaVA saved to:", merged_path)
-
-
-
 
