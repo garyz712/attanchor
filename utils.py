@@ -135,8 +135,13 @@ class TokenMixer(nn.Module):
         for b in range(bsz):
             # ---------- 2. Prompt mask (TRAIN vs INFER) ----------
             if labels is not None: #Training
-                prompt_mask = labels[b].eq(-100)
+                # Fix: Exclude padding by requiring attention_mask == 1
+                prompt_mask = (labels[b] == -100) & (attention_mask[b] == 1)
                 #print("prompt_mask: ", prompt_mask)
+                # Also exclude padding from response mask
+                resp_mask = (labels[b] != -100) & (attention_mask[b] == 1)
+                #print("resp_mask: ", resp_mask)                
+
             else:  # Inference: prompt == everything up to last "ASSISTANT:"
                 hits = (input_ids[b] == sep_id).nonzero(as_tuple=True)[0]
                 if hits.numel() == 0:
@@ -212,7 +217,7 @@ class TokenMixer(nn.Module):
                     lab.append(txt_labels[t_idx])
 
             if labels is not None:  # Training: add answer tokens
-                resp_mask = ~prompt_mask
+                # resp_mask = ~prompt_mask
                 reordered.extend(language_model_embedding(input_ids[b])[resp_mask])
                 lab.extend(labels[b][resp_mask].tolist())
 
@@ -234,9 +239,11 @@ class TokenMixer(nn.Module):
             if seq.numel() > 0:  # Handle empty sequences
                 pad_seq[b, :seq.size(0)] = seq
                 pad_att[b, :att.size(0)] = att
+                sl = seq.size(0)
+                if sl < max_len:
+                    pad_seq[b, sl:] = language_model_embedding(input_ids[b, sl:])
                 if labels is not None:
                     pad_lab[b, :lab.size(0)] = lab
-        print
 
         return pad_seq, pad_att, pad_lab
 
@@ -485,6 +492,9 @@ def load_llava_instruct_150k_local(max_samples=8000, seed=42, num_samples_to_sho
             # ------------- 3. Build full conversation -----------
             prompt = f"{user_text}\nASSISTANT:"
             convo = f"{prompt} {asst_text} {processor.tokenizer.eos_token}"
+
+# Write previous code into a function, getting image, prompt and convo from input row
+
 
             # Tokenize conversation
             enc = processor(

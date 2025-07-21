@@ -33,10 +33,10 @@ if args.name is None:
 
 from_checkpoint = False
 
-max_samples = 102000
 today_dir = args.name
-epochs = 2
-metric_data_max_size = 20
+max_samples = 162000
+epochs = 1
+metric_data_max_size = 400
 similarity_threshold = 0.1
 
 if (not args.no_log):
@@ -124,7 +124,7 @@ load_data = load_llava_instruct_150k_local(
 )
 
 
-split_ratio = 0.96
+split_ratio = 0.98
 train_data = load_data[:int(len(load_data)*split_ratio)]
 test_data = load_data[int(len(load_data)*split_ratio):]
 
@@ -186,12 +186,14 @@ training_args = TrainingArguments(
     warmup_ratio = 0.03,
     fp16=True,
     bf16=False,
-    logging_steps=10,
-    save_steps=8000,
+    logging_steps=100,
+    save_steps=2000,
     save_total_limit=None,
     report_to="none",
     remove_unused_columns=False,
-    eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+    # eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+    eval_strategy="steps",
+    eval_steps=1000,
     per_device_eval_batch_size=1, # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
     weight_decay=1e-3,
 )
