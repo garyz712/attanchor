@@ -34,10 +34,13 @@ if args.name is None:
 from_checkpoint = False
 
 today_dir = args.name
-max_samples = 162000
-epochs = 1
-metric_data_max_size = 400
-similarity_threshold = 0.1
+max_samples = 162
+epochs = 2
+metric_data_max_size = 40
+similarity_threshold = 1
+think_mode = False
+eval_steps = 10
+save_steps = 2000
 
 if (not args.no_log):
     # Create parent directories if needed
@@ -48,9 +51,7 @@ if (not args.no_log):
 
 if (from_checkpoint):
     # disabled for now
-
     # pretained_path = None
-
     # # Load the full merged model (LoRA already merged into base)
     # model = LlavaForConditionalGeneration.from_pretrained(
     #     pretained_path,
@@ -70,7 +71,6 @@ else:
         device_map="cuda"
     )
 
-
     processor = AutoProcessor.from_pretrained(model_id)
     processor.patch_size = model.config.vision_config.patch_size
     print("✓ Tiny‑LLaVA loaded in FP16 on A100")
@@ -79,6 +79,7 @@ else:
 
 
 model.token_mixer.similarity_threshold = similarity_threshold
+model.token_mixer.think_mode = think_mode
 
 #########################################################
 
@@ -187,13 +188,13 @@ training_args = TrainingArguments(
     fp16=True,
     bf16=False,
     logging_steps=100,
-    save_steps=2000,
+    save_steps=save_steps,
     save_total_limit=None,
     report_to="none",
     remove_unused_columns=False,
     # eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
     eval_strategy="steps",
-    eval_steps=1000,
+    eval_steps=eval_steps,
     per_device_eval_batch_size=1, # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
     weight_decay=1e-3,
 )

@@ -42,6 +42,7 @@ class TokenMixer(nn.Module):
     def __init__(self):
         super().__init__()
         self.similarity_threshold = 0.1
+        self.think_mode = False
 
     def forward(
         self,
@@ -135,12 +136,16 @@ class TokenMixer(nn.Module):
         for b in range(bsz):
             # ---------- 2. Prompt mask (TRAIN vs INFER) ----------
             if labels is not None: #Training
-                # Fix: Exclude padding by requiring attention_mask == 1
-                prompt_mask = (labels[b] == -100) & (attention_mask[b] == 1)
-                #print("prompt_mask: ", prompt_mask)
-                # Also exclude padding from response mask
-                resp_mask = (labels[b] != -100) & (attention_mask[b] == 1)
-                #print("resp_mask: ", resp_mask)                
+                if self.think_mode:
+                    prompt_mask = (labels[b] == -100)
+                    resp_mask = ~prompt_mask
+                else:
+                    #Fix: Exclude padding by requiring attention_mask == 1
+                    prompt_mask = (labels[b] == -100) & (attention_mask[b] == 1)
+                    #print("prompt_mask: ", prompt_mask)
+                    # Also exclude padding from response mask
+                    resp_mask = (labels[b] != -100) & (attention_mask[b] == 1)
+                    #print("resp_mask: ", resp_mask)
 
             else:  # Inference: prompt == everything up to last "ASSISTANT:"
                 hits = (input_ids[b] == sep_id).nonzero(as_tuple=True)[0]
@@ -217,7 +222,6 @@ class TokenMixer(nn.Module):
                     lab.append(txt_labels[t_idx])
 
             if labels is not None:  # Training: add answer tokens
-                # resp_mask = ~prompt_mask
                 reordered.extend(language_model_embedding(input_ids[b])[resp_mask])
                 lab.extend(labels[b][resp_mask].tolist())
 

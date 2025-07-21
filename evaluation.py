@@ -21,7 +21,7 @@ from datasets import load_dataset
 import argparse
 import sys
 
-from eval_utils import *
+from metric_utils import *
 from pycocoevalcap.spice.spice import Spice
 from pycocoevalcap.cider.cider import Cider
 from evaluate import load
@@ -40,6 +40,7 @@ today_dir = args.name
 max_samples = 120
 metric_data_max_size = 10
 similarity_threshold = 0.1
+think_mode = True
 merged_path = "tinyllava-lora/"+today_dir+"/merged"
 
 
@@ -55,6 +56,7 @@ processor = AutoProcessor.from_pretrained(merged_path)
 processor.patch_size = 14
 model.set_token_mixer_processor(processor)
 model.token_mixer.similarity_threshold = similarity_threshold
+model.token_mixer.think_mode = think_mode
 model.eval()
 
 
