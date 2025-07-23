@@ -452,6 +452,32 @@ async def fetch_image(session, url):
         raise ValueError(f"Image fetch failed: {e}")
 
 
+def unwrap_150k_row(row, image_dir = "../coco/train2017/"):
+    user_msg = next(m["value"] for m in row["conversations"] if m["from"] == "human")
+    asst_msg = next(m["value"] for m in row["conversations"] if m["from"] == "gpt")
+    num_image_tokens = user_msg.count("<image>")
+    if num_image_tokens != 1:
+        raise ValueError(f"Skipping row with {num_image_tokens} <image> tokens")
+
+    user_text = '<image>\n' + re.sub(r'\n*<image>\n*', '', user_msg).strip()
+    # print(user_text, type(user_text))
+
+    asst_text = asst_msg.strip()
+    if not user_text or not asst_text:
+        raise ValueError("Empty user or assistant text")
+
+    # Load image from local directory 
+    image_filename = row["image"]  # e.g., '000000168718.jpg'
+    image_path = os.path.join(image_dir, image_filename)
+
+    if not os.path.exists(image_path):
+        raise ValueError(f"Image not found at {image_path}")
+
+    image = Image.open(image_path).convert("RGB")
+
+    return user_text, asst_text, image
+
+
 
 def load_llava_instruct_150k_local(max_samples=8000, seed=42, num_samples_to_show=3, processor=None, image_dir="coco/train2017/"):
 
@@ -472,33 +498,11 @@ def load_llava_instruct_150k_local(max_samples=8000, seed=42, num_samples_to_sho
             break
 
         try:
-            # ------------- 1. Pull texts ----------------
-            user_msg = next(m["value"] for m in row["conversations"] if m["from"] == "human")
-            asst_msg = next(m["value"] for m in row["conversations"] if m["from"] == "gpt")
-            user_text = user_msg.strip()
-            num_image_tokens = user_text.count("<image>")
-            if num_image_tokens != 1:
-                raise ValueError(f"Skipping row with {num_image_tokens} <image> tokens")
+            user_text, asst_text, image = unwrap_150k_row(row, image_dir)
 
-            asst_text = asst_msg.strip()
-            if not user_text or not asst_text:
-                raise ValueError("Empty user or assistant text")
-
-            # ------------- 2. Load image from local directory --------
-            image_filename = row["image"]  # e.g., '000000168718.jpg'
-            image_path = os.path.join(image_dir, image_filename)
-
-            if not os.path.exists(image_path):
-                raise ValueError(f"Image not found at {image_path}")
-
-            image = Image.open(image_path).convert("RGB")
-
-            # ------------- 3. Build full conversation -----------
+            # Build full conversation
             prompt = f"{user_text}\nASSISTANT:"
             convo = f"{prompt} {asst_text} {processor.tokenizer.eos_token}"
-
-# Write previous code into a function, getting image, prompt and convo from input row
-
 
             # Tokenize conversation
             enc = processor(
@@ -741,24 +745,11 @@ def compute_bleu(model, processor, val_data, max_new_tokens=64, do_sample=False,
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing BLEU"):
-        # Mimic compare_infer_results input processing
-        img = sample["images"][0]  # Use first image, as in compare_infer_results
-        parts = sample["messages"][0]["content"]  # User message content
-
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Start with <image> if present, then append text parts
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
 
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
+        # print(gt_answer, type(gt_answer))
 
         question = question + "\nASSISTANT:"
 
@@ -823,7 +814,7 @@ class CustomTrainer(Trainer):
                 model=self.model,
                 processor=self.processor,
                 val_data=self.val_data,
-                max_new_tokens=64,
+                max_new_tokens=128,
                 do_sample=False
             )
             metrics[f"{metric_key_prefix}_bleu"] = bleu_score

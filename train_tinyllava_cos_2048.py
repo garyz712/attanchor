@@ -16,6 +16,7 @@ import os
 import argparse
 import sys
 from pathlib import Path
+import json
 import re
 from datasets import config
 
@@ -33,18 +34,22 @@ if args.name is None:
 
 from_checkpoint = False
 
+run_config = {}
 today_dir = args.name
-max_samples = 162
-epochs = 2
-metric_data_max_size = 40
-similarity_threshold = 1
+max_samples = 160000
+epochs = 1
+metric_data_max_size = 400
+similarity_threshold = 0.1
 think_mode = False
-eval_steps = 10
+eval_steps = 1000
 save_steps = 2000
+lora_rank = 32
 
 if (not args.no_log):
     # Create parent directories if needed
     Path('tinyllava-lora/'+today_dir).mkdir(parents=True, exist_ok=True)
+
+    # save_config = 
 
     log_file = open('tinyllava-lora/'+today_dir+"/printout.txt", "a")
     sys.stdout = Tee(sys.__stdout__, log_file)
@@ -91,8 +96,8 @@ model.config.is_encoder_decoder = False          # <- crucial line
 
 model = prepare_model_for_kbit_training(model)
 lora_cfg = LoraConfig(
-    r=8, # TODO
-    lora_alpha=16, # TODO
+    r=lora_rank, # TODO
+    lora_alpha=lora_rank*2, # TODO
     lora_dropout=0.05,
     bias="none",
     task_type="CAUSAL_LM",
@@ -137,10 +142,11 @@ print("***********************************************\n\n")
 
 # Load validation data (raw dataset, not load_llava_instruct_150k_local)
 metric_data = load_dataset(
-    "unsloth/llava-instruct-mix-vsft-mini",
-    split="test",  # Use train split as validation (adjust if needed)
-    streaming=False
-).shuffle(seed=126).select(range(metric_data_max_size))  
+        "liuhaotian/LLaVA-Instruct-150K",
+        split="train",
+        streaming=True
+).shuffle(seed=126).take(metric_data_max_size)
+# print(type(metric_data))
 
 # Example BLEU calculation
 example_predictions = ["Cat is on mat"]
@@ -163,7 +169,7 @@ bleu_score = compute_bleu(
     model=model,
     processor=processor,
     val_data=metric_data,
-    max_new_tokens=64,
+    max_new_tokens=128,
     do_sample=False
 )
 print(f"Test Sample BLEU Score: {bleu_score:.4f}")
@@ -187,7 +193,7 @@ training_args = TrainingArguments(
     warmup_ratio = 0.03,
     fp16=True,
     bf16=False,
-    logging_steps=100,
+    logging_steps=1000,
     save_steps=save_steps,
     save_total_limit=None,
     report_to="none",
