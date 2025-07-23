@@ -36,10 +36,11 @@ from_checkpoint = False
 
 run_config = {}
 today_dir = args.name
-max_samples = 160000
+train_ds_num = 160000
 epochs = 1
-metric_data_max_size = 400
-similarity_threshold = 0.1
+test_ds_num = 2000
+metric_ds_num = 600
+similarity_threshold = 1
 think_mode = False
 eval_steps = 1000
 save_steps = 2000
@@ -96,8 +97,8 @@ model.config.is_encoder_decoder = False          # <- crucial line
 
 model = prepare_model_for_kbit_training(model)
 lora_cfg = LoraConfig(
-    r=lora_rank, # TODO
-    lora_alpha=lora_rank*2, # TODO
+    r=lora_rank,
+    lora_alpha=lora_rank*2,
     lora_dropout=0.05,
     bias="none",
     task_type="CAUSAL_LM",
@@ -121,18 +122,45 @@ model.config.image_token_index = processor.tokenizer.convert_tokens_to_ids("<ima
 #     batch_size=10
 # ))
 
-load_data = load_llava_instruct_150k_local(
+# split_ratio = 0.98
+# metric_test_data_percetage = 0.4
+
+# train_ds_num, test_ds_num, metric_ds_num = calculate_dataset_sizes(dataset_size, split_ratio, metric_test_data_percetage)
+
+seed = 126
+
+train_ds_iter = load_dataset(
+        "liuhaotian/LLaVA-Instruct-150K",
+        split="train",
+        streaming=True
+    ).shuffle(seed=seed, buffer_size=1000).skip(max(test_ds_num,metric_ds_num) ).take(train_ds_num)
+
+test_ds_iter = load_dataset(
+        "liuhaotian/LLaVA-Instruct-150K",
+        split="train",
+        streaming=True
+    ).shuffle(seed=seed, buffer_size=1000).take(test_ds_num)
+
+metric_ds_iter = load_dataset(
+        "liuhaotian/LLaVA-Instruct-150K",
+        split="train",
+        streaming=True
+    ).shuffle(seed=seed, buffer_size=1000).take(metric_ds_num)
+
+train_data = load_llava_instruct_150k_local(
+    train_ds_iter, 
     processor=processor,
-    max_samples=max_samples,
-    seed=42,
     num_samples_to_show=3,
     image_dir = "../coco/train2017/"
 )
 
+test_data = load_llava_instruct_150k_local(
+    test_ds_iter,
+    processor=processor,
+    num_samples_to_show=2,
+    image_dir = "../coco/train2017/"
+)
 
-split_ratio = 0.98
-train_data = load_data[:int(len(load_data)*split_ratio)]
-test_data = load_data[int(len(load_data)*split_ratio):]
 
 print("dataset loaded")
 print("train_data:", len(train_data))
@@ -140,13 +168,6 @@ print("test_data:", len(test_data))
 print("***********************************************\n\n")
 
 
-# Load validation data (raw dataset, not load_llava_instruct_150k_local)
-metric_data = load_dataset(
-        "liuhaotian/LLaVA-Instruct-150K",
-        split="train",
-        streaming=True
-).shuffle(seed=126).take(metric_data_max_size)
-# print(type(metric_data))
 
 # Example BLEU calculation
 example_predictions = ["Cat is on mat"]
@@ -168,7 +189,7 @@ torch.cuda.empty_cache()
 bleu_score = compute_bleu(
     model=model,
     processor=processor,
-    val_data=metric_data,
+    val_data=metric_ds_iter,
     max_new_tokens=128,
     do_sample=False
 )
@@ -216,7 +237,7 @@ trainer = CustomTrainer(
     train_dataset=train_data,
     eval_dataset=test_data,  # Use a subset of training data for evaluation (or replace with val_data)
     data_collator=collator,
-    val_data=metric_data,  # Pass the validation dataset
+    val_data=metric_ds_iter,  # Pass the validation dataset
     processor=processor,  # Pass the processor
 )
 

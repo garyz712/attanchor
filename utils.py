@@ -451,6 +451,12 @@ async def fetch_image(session, url):
     except Exception as e:
         raise ValueError(f"Image fetch failed: {e}")
 
+def calculate_dataset_sizes(dataset_size, split_ratio, metric_data_percetage = 1):
+    train_ds_num = int(split_ratio*dataset_size)
+    test_ds_num = int((1-split_ratio)*dataset_size)
+    metric_ds_num = int(test_ds_num*metric_data_percetage)
+    return train_ds_num, test_ds_num, metric_ds_num
+
 
 def unwrap_150k_row(row, image_dir = "../coco/train2017/"):
     user_msg = next(m["value"] for m in row["conversations"] if m["from"] == "human")
@@ -479,16 +485,9 @@ def unwrap_150k_row(row, image_dir = "../coco/train2017/"):
 
 
 
-def load_llava_instruct_150k_local(max_samples=8000, seed=42, num_samples_to_show=3, processor=None, image_dir="coco/train2017/"):
+def load_llava_instruct_150k_local(ds, max_samples=200000, num_samples_to_show=3, processor=None, image_dir="coco/train2017/"):
 
-    # Load dataset in streaming mode
-    ds = load_dataset(
-        "liuhaotian/LLaVA-Instruct-150K",
-        split="train",
-        streaming=True
-    ).shuffle(seed=seed, buffer_size=1000)
-
-    print("Dataset loaded in streaming mode")
+    print("Loading llava 150k")
 
     processed, skips, samples_to_show = [], 0, []
     IGNORE = -100  # Constant for ignoring tokens in labels
