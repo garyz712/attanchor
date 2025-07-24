@@ -36,7 +36,227 @@ class Tee:
     def flush(self):
         for s in self.streams:
             s.flush()
-            
+
+
+class EnhancedTokenMixer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.similarity_threshold = 0.1
+        self.think_mode = False
+
+    def forward(
+        self,
+        pixel_values,
+        input_ids,
+        attention_mask,
+        labels,
+        tokenizer,
+        language_model_embedding,
+        vision_tower,
+        projector,
+        llama_hidden_size=2048,
+        use_permutation=True,
+    ):
+        """
+        Reorders input tokens and labels based on cosine similarity between 2048-D embeddings.
+        Image tokens are copied and placed next to their most similar text token if the similarity
+        exceeds the specified threshold, while original image tokens remain in their original positions.
+        Args:
+            pixel_values: [batch, 3, H, W]
+            input_ids: [batch, seq_len]
+            attention_mask: [batch, seq_len]
+            labels: [batch, seq_len], with -100 for prompt tokens, or None during inference
+            tokenizer: Processor’s tokenizer
+            language_model_embedding: Language model’s embedding layer
+            vision_tower: CLIP vision encoder
+            projector: Multimodal projector
+            llama_hidden_size: Hidden size of LLaMA (default: 2048)
+            use_permutation: Whether to apply token reordering (default: True)
+            similarity_threshold: Minimum cosine similarity to copy image token (default: 0.1)
+        Returns:
+            inputs_embeds: [batch, new_seq_len, 2048]
+            new_attention_mask: [batch, new_seq_len]
+            new_labels: [batch, new_seq_len] (None during inference)
+        """
+        if not use_permutation:
+            bsz = input_ids.size(0)
+            # 1. Look up text embeddings
+            txt_embeds = language_model_embedding(input_ids)  # [batch, seq_len, hidden_size]
+
+            # 2. Get vision features
+            img_hidden = vision_tower(pixel_values, output_hidden_states=True).hidden_states[-2][:, 1:, :]  # [batch, num_patches, vision_hidden_size]
+            img_embeds = projector(img_hidden).to(dtype=txt_embeds.dtype)  # [batch, num_patches, hidden_size]
+
+            # 3. Get image token ID
+            image_token_id = tokenizer.convert_tokens_to_ids("<image>")
+
+            # 4. Create mask for image tokens
+            special_image_mask = (input_ids == image_token_id).unsqueeze(-1)  # [batch, seq_len, 1]
+            special_image_mask = special_image_mask.expand_as(txt_embeds).to(txt_embeds.device)  # [batch, seq_len, hidden_size]
+            n_image_tokens = (input_ids == image_token_id).sum()
+
+            # 5. Validate number of image tokens against image features
+            n_image_features = img_embeds.view(-1).shape[0]  # Total features across batch
+            if n_image_tokens * img_embeds.shape[-1] != n_image_features:
+                raise ValueError(
+                    f"Image features and image tokens do not match: tokens: {n_image_tokens}, features: {n_image_features // img_embeds.shape[-1]}"
+                )
+
+            # 6. Flatten image features to match token positions
+            img_embeds_flat = img_embeds.view(-1, img_embeds.shape[-1])  # [batch * num_patches, hidden_size]
+
+            # 7. Replace image tokens with image features
+            inputs_embeds = txt_embeds.masked_scatter(special_image_mask, img_embeds_flat)
+
+            # 8. Keep attention mask and labels unchanged
+            new_attention_mask = attention_mask
+            new_labels = labels
+
+            #print(inputs_embeds.shape)
+
+            return inputs_embeds, new_attention_mask, new_labels
+
+        bsz = input_ids.size(0)
+
+        # ---------- 1. Obtain 2048-D image patch embeddings (dtype matches LM) ----------
+        img_hidden = vision_tower(pixel_values, output_hidden_states=True).hidden_states[-2][:, 1:, :]  # [batch, num_patches, vision_hidden_size]
+        img_embeds = projector(img_hidden).to(dtype=language_model_embedding.weight.dtype)  # [B, 576, 2048]
+
+        reordered_seqs, reordered_atts, reordered_labs = [], [], []
+
+        # Pre-compute id of the image sentinel once
+        image_token_id = tokenizer.convert_tokens_to_ids("<image>")
+        # Pre-compute id of the ASSISTANT separator once (last token of the string)
+        sep_id = tokenizer("ASSISTANT:", add_special_tokens=False).input_ids[-1]
+
+        for b in range(bsz):
+
+            #print(input_ids[b])
+            # ---------- 2. Prompt mask (TRAIN vs INFER) ----------
+            if labels is not None:  # Training
+                if self.think_mode:
+                    prompt_mask = (labels[b] == -100)
+                    resp_mask = ~prompt_mask
+                else:
+                    # Fix: Exclude padding by requiring attention_mask == 1
+                    prompt_mask = (labels[b] == -100) & (attention_mask[b] == 1)
+                    # Also exclude padding from response mask
+                    resp_mask = (labels[b] != -100) & (attention_mask[b] == 1)
+
+
+            else:  # Inference: prompt == everything up to last "ASSISTANT:"
+                hits = (input_ids[b] == sep_id).nonzero(as_tuple=True)[0]
+                if hits.numel() == 0:
+                    # No separator in this prompt → treat the whole sequence as prompt
+                    prompt_mask = attention_mask[b].bool()
+                else:
+                    sep_pos = hits.max()
+                    prompt_mask = torch.arange(input_ids.size(1), device=input_ids.device) <= sep_pos
+
+            prompt_ids = input_ids[b][prompt_mask]
+            prompt_text = prompt_ids[prompt_ids.ne(image_token_id)][2:]  # excluding 1 and 29871 tokens
+
+            # ---------- 3. Group image patches by cosine similarity ----------
+            if prompt_text.numel() == 0:  # Corner-case: image-only prompt
+                groups, num_txt = [[]], 1
+                txt_labels = torch.tensor([-100], device=input_ids.device)
+                # Keep all image tokens in their original position
+                original_images = img_embeds[b]  # All images are retained
+            else:
+                txt_embeds = language_model_embedding(prompt_text.unsqueeze(0)).squeeze(0)  # [T, 2048]
+                sim = F.cosine_similarity(
+                    txt_embeds.unsqueeze(1),  # [T, 1, 2048]
+                    img_embeds[b].unsqueeze(0),  # [1, 576, 2048]
+                    dim=2,
+                )  # [T, 576]
+                assign = sim.argmax(dim=0)  # [576]
+                max_sim = sim.max(dim=0).values  # [576]
+                #print("max_sim", max_sim)
+                groups = [[] for _ in range(txt_embeds.size(0))]
+                # Keep all image tokens in their original position
+                original_images = img_embeds[b]  # [576, 2048]
+                # Assign COPIES of image embeddings to text tokens if similarity exceeds threshold
+                for img_idx, (txt_idx, sim_score) in enumerate(zip(assign, max_sim)):
+                    if sim_score >= self.similarity_threshold:
+                        groups[txt_idx].append(img_embeds[b, img_idx])
+
+                num_txt = txt_embeds.size(0)
+                txt_labels = torch.full((num_txt,), -100, dtype=torch.long, device=input_ids.device)
+
+            reordered, lab = [], []
+
+            #print("groups", groups)
+
+            # Add BOS token (if present)
+            bos_token_id = 1  # BOS token (<s>)
+            if (prompt_ids == bos_token_id).any():
+                bos_embed = language_model_embedding(torch.tensor([bos_token_id], device=input_ids.device)).squeeze(0)  # [2048]
+                reordered.append(bos_embed)
+                lab.append(-100)
+
+            # Add original image tokens at the start
+            if original_images.numel() > 0:
+                reordered.extend(original_images)
+                lab.extend([-100] * len(original_images))
+
+            # Add space token (if present)
+            space_token_id = 29871  # space token
+            if (prompt_ids == space_token_id).any():
+                reordered.append(language_model_embedding(torch.tensor([space_token_id], device=input_ids.device)).squeeze(0))
+                lab.append(-100)
+
+            #print("reordered", reordered)
+            #print("reordered", language_model_embedding(torch.tensor([input_ids[b][0]], device=input_ids.device) ) == reordered[0])
+            #print("reordered", language_model_embedding(torch.tensor([input_ids[b][577] ], device=input_ids.device) ) == reordered[577])
+
+            # Add grouped image tokens (copies) and text tokens
+            for t_idx in range(num_txt):
+                # Add copied image tokens for this text token
+                if groups[t_idx]:  # Only add if there are image tokens assigned
+                    reordered.extend(groups[t_idx])
+                    lab.extend([-100] * len(groups[t_idx]))
+                if t_idx < len(txt_embeds):
+                    reordered.append(txt_embeds[t_idx])
+                    lab.append(txt_labels[t_idx])
+
+            if labels is not None:  # Training: add answer tokens
+                #resp_mask = ~prompt_mask
+                reordered.extend(language_model_embedding(input_ids[b])[resp_mask])
+                lab.extend(labels[b][resp_mask].tolist())
+
+            reordered_seqs.append(torch.stack(reordered) if reordered else torch.tensor([], device=input_ids.device, dtype=img_embeds.dtype))
+            reordered_atts.append(torch.ones(len(reordered), device=input_ids.device, dtype=torch.long))
+            reordered_labs.append(torch.tensor(lab, device=input_ids.device, dtype=torch.long))
+
+        # ---------- 5. Pad to equal length ----------
+        max_len = max(seq.size(0) for seq in reordered_seqs) if reordered_seqs else 1
+        dtype = img_embeds.dtype
+        pad_seq = torch.zeros(bsz, max_len, llama_hidden_size, device=input_ids.device, dtype=dtype)
+        pad_att = torch.zeros(bsz, max_len, device=input_ids.device, dtype=torch.long)
+        pad_lab = None if labels is None else torch.full(
+            (bsz, max_len), -100, device=input_ids.device, dtype=torch.long
+        )
+
+        for b, (seq, att, lab) in enumerate(zip(reordered_seqs, reordered_atts, reordered_labs)):
+            if seq.numel() > 0:  # Handle empty sequences
+                pad_seq[b, :seq.size(0)] = seq
+                #print("pad_seq[b], len(seq)", len(pad_seq[b]), len(seq))
+                pad_att[b, :att.size(0)] = att
+                #print("pad_att[b], len(att)", len(pad_att[b]), len(att))
+
+                sl = seq.size(0)
+                pad_token_id = tokenizer.pad_token_id 
+                pad_embed_single = language_model_embedding(torch.tensor([pad_token_id], device=input_ids.device)).squeeze(0)
+                if sl < max_len:
+                    pad_embed = pad_embed_single.repeat(max_len - sl, 1)  # [pad_len, hidden_size]
+                    pad_seq[b, sl:] = pad_embed
+                    #pad_seq[b, sl:] = language_model_embedding(input_ids[b, sl:])
+
+                if labels is not None:
+                    pad_lab[b, :lab.size(0)] = lab
+
+        return pad_seq, pad_att, pad_lab          
+
 
 class TokenMixer(nn.Module):
     def __init__(self):
@@ -275,9 +495,9 @@ def check_trainable_parameters(model):
 
 
 class CustomLlavaForConditionalGeneration(LlavaForConditionalGeneration):
-    def __init__(self, config):
+    def __init__(self, config, token_mixer_class = TokenMixer):
         super().__init__(config)
-        self.token_mixer = TokenMixer()
+        self.token_mixer = token_mixer_class()
         self.processor = None
     
     def set_token_mixer_processor(self, processor):
