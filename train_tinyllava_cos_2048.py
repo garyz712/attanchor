@@ -41,10 +41,11 @@ epochs = 1
 test_ds_num = 2000
 metric_ds_num = 600
 similarity_threshold = 0.1
-think_mode = True
+think_mode = False
+enhance_mode = False
 eval_steps = 1000
 save_steps = 2000
-lora_rank = 32
+lora_rank = 16
 
 if (not args.no_log):
     # Create parent directories if needed
@@ -87,6 +88,7 @@ else:
 
 model.token_mixer.similarity_threshold = similarity_threshold
 model.token_mixer.think_mode = think_mode
+model.token_mixer.enhance_mode = enhance_mode
 
 #########################################################
 

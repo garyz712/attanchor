@@ -37,12 +37,14 @@ if args.name is None:
     exit()    
 
 today_dir = args.name
-max_samples = 120
-metric_data_max_size = 10
+metric_ds_num = 600
 similarity_threshold = 0.1
 think_mode = True
+enhance_mode = False
 merged_path = "tinyllava-lora/"+today_dir+"/merged"
 
+
+result = {}
 
 # Load the full merged model (LoRA already merged into base)
 model = CustomLlavaForConditionalGeneration.from_pretrained(
@@ -57,61 +59,15 @@ processor.patch_size = 14
 model.set_token_mixer_processor(processor)
 model.token_mixer.similarity_threshold = similarity_threshold
 model.token_mixer.think_mode = think_mode
+model.token_mixer.enhance_mode = enhance_mode
 model.eval()
 
-
-
-# Load validation data (raw dataset, not load_llava_instruct_150k_local)
-metric_data = load_dataset(
-    "unsloth/llava-instruct-mix-vsft-mini",
-    split="test",  # Use train split as validation (adjust if needed)
-    streaming=False
-).shuffle(seed=126).select(range(metric_data_max_size))  
-
-
-
-
-# Load base model with custom class
-base_model_id = "bczhou/tiny-llava-v1-hf"
-base_model = CustomLlavaForConditionalGeneration.from_pretrained(
-    base_model_id,
-    torch_dtype=torch.float16,
-    device_map="cuda"
-)
-base_processor = AutoProcessor.from_pretrained(base_model_id)
-base_model.eval()
-print("✓ Base TinyLLaVA loaded in FP16 on CUDA")
-
-
-# Run with one sample, greedy decoding
 seed = 4
-# test_ds = load_dataset(
-#     # "unsloth/llava-instruct-mix-vsft-mini",
-#     "liuhaotian/LLaVA-Instruct-150K",
-#     split="test",
-#     streaming=True
-# ).shuffle(seed=seed)
-
-# load_data = load_llava_instruct_150k_local(
-#     processor=processor,
-#     max_samples=max_samples,
-#     seed=42,
-#     num_samples_to_show=3,
-#     image_dir = "../coco/train2017/"
-# )
-
-# Run comparison
-# compare_infer_results(
-#     ds=load_data,
-#     base_model=base_model,
-#     base_processor=base_processor,
-#     fine_tuned_model=model,
-#     fine_tuned_processor=processor,
-#     idxes=list(range(8)),
-#     max_new_tokens=64,
-#     do_sample=False  # Greedy decoding for consistency
-# )
-
+metric_ds_iter = load_dataset(
+        "liuhaotian/LLaVA-Instruct-150K",
+        split="train",
+        streaming=True
+    ).shuffle(seed=seed, buffer_size=1000).take(metric_ds_num)
 
 
 print("###############################BERT Score###############################")
@@ -126,13 +82,12 @@ torch.cuda.empty_cache()
 bertscore = compute_bertscore(
     model=model,
     processor=processor,
-    val_data=metric_data,
+    val_data=metric_ds_iter,
     max_new_tokens=64,
     do_sample=False
 )
 print(f"Validation BERTScore after LORA fine tuning: {bertscore:.4f}\n")
-
-
+result['bertscore'] = bertscore
 
 
 print("###############################METEOR Score###############################")
@@ -148,11 +103,12 @@ torch.cuda.empty_cache()
 meteor_score = compute_meteor(
     model=model,
     processor=processor,
-    val_data=metric_data,
+    val_data=metric_ds_iter,
     max_new_tokens=64,
     do_sample=False
 )
 print(f"Validation METEOR after LORA fine tuning: {meteor_score:.4f}\n")
+result['meteor_score'] = meteor_score
 
 
 
@@ -171,11 +127,12 @@ torch.cuda.empty_cache()
 cider_score = compute_cider(
     model=model,
     processor=processor,
-    val_data=metric_data,
+    val_data=metric_ds_iter,
     max_new_tokens=64,
     do_sample=False
 )
 print(f"Validation CIDEr after LORA fine tuning: {cider_score:.4f}\n")
+result['cider_score'] = cider_score
 
 
 
@@ -193,11 +150,12 @@ torch.cuda.empty_cache()
 rouge_l_score = compute_rouge_l(
     model=model,
     processor=processor,
-    val_data=metric_data,
+    val_data=metric_ds_iter,
     max_new_tokens=64,
     do_sample=False
 )
 print(f"Validation ROUGE-L after LORA fine tuning: {rouge_l_score:.4f}\n")
+result['rouge_l_score'] = rouge_l_score
 
 
 
@@ -215,7 +173,7 @@ print(f"Example SPICE Score: {example_spice:.4f}")
 
 
 # Ensure data has 'id' field; if not, add synthetic IDs
-spice_val_data = metric_data.map(lambda x, idx: {**x, "id": idx}, with_indices=True)
+spice_val_data = metric_ds_iter.map(lambda x, idx: {**x, "id": idx}, with_indices=True)
 
 # Compute validation SPICE
 torch.cuda.empty_cache()
@@ -227,5 +185,8 @@ spice_score = compute_spice(
     do_sample=False
 )
 print(f"Validation SPICE Score before LoRA fine-tuning: {spice_score:.4f}")
+result['spice_score'] = spice_score
 
+
+print(result)
 

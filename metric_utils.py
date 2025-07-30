@@ -5,6 +5,7 @@ import nltk
 from pycocoevalcap.spice.spice import Spice
 from pycocoevalcap.cider.cider import Cider
 from evaluate import load
+from utils import unwrap_150k_row
 from rouge_score import rouge_scorer
 nltk.download('punkt')
 nltk.download('wordnet')  # Required for METEOR
@@ -15,24 +16,11 @@ def compute_bertscore(model, processor, val_data, max_new_tokens=64, do_sample=F
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing BERTScore"):
-        # Mimic compare_infer_results input processing
-        img = sample["images"][0]  # Use first image
-        parts = sample["messages"][0]["content"]  # User message content
-
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Start with <image> if present, then append text parts
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
 
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
+        # print(gt_answer, type(gt_answer))
 
         question = question + "\nASSISTANT:"
 
@@ -84,22 +72,9 @@ def compute_cider(model, processor, val_data, max_new_tokens=64, do_sample=False
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing CIDEr"):
-        img = sample["images"][0]
-        parts = sample["messages"][0]["content"]
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Start with <image> if present, then append text parts
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
-
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
 
         question = question + "\nASSISTANT:"
 
@@ -143,22 +118,10 @@ def compute_meteor(model, processor, val_data, max_new_tokens=64, do_sample=Fals
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing METEOR"):
-        img = sample["images"][0]
-        parts = sample["messages"][0]["content"]
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Start with <image> if present, then append text parts
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
 
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
 
         question = question + "\nASSISTANT:"
 
@@ -200,22 +163,11 @@ def compute_rouge_l(model, processor, val_data, max_new_tokens=64, do_sample=Fal
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing ROUGE-L"):
-        img = sample["images"][0]
-        parts = sample["messages"][0]["content"]
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Start with <image> if present, then append text parts
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
 
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
+        
         question = question + "\nASSISTANT:"
 
         inputs = processor(
@@ -256,27 +208,12 @@ def compute_spice(model, processor, val_data, max_new_tokens=64, do_sample=False
     predictions, references = [], []
 
     for sample in tqdm(val_data, desc="Computing SPICE"):
-        # Mimic the input processing from the BLEU example
-        img = sample["images"][0]  # Use first image
-        parts = sample["messages"][0]["content"]  # User message content
 
-        text_parts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
-        has_image = any(p["type"] == "image" for p in parts)
-
-        # Construct input prompt
-        question = "<image> " if has_image else ""
-        question += " ".join(text_parts).strip()
-        question = question + "\nASSISTANT:"
-
-        # Get ground truth answer
-        gt_answer = next(
-            c["text"] for m in sample["messages"]
-            if m["role"] == "assistant"
-            for c in m["content"] if c["type"] == "text"
-        ).strip()
-
-        # Prepare input for the model
         processor.patch_size = 14
+
+        question, gt_answer, img = unwrap_150k_row(sample)
+        
+        # Prepare input for the model
         inputs = processor(
             text=question,
             images=img,
