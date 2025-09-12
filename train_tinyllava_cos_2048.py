@@ -9,7 +9,7 @@ from transformers import LlavaForConditionalGeneration, AutoProcessor
 import traceback
 import random
 import numpy as np
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, PeftModel, PeftConfig
 from utils import *
 from transformers import TrainingArguments, Trainer, default_data_collator
 import os
@@ -19,6 +19,7 @@ from pathlib import Path
 import json
 import re
 from datasets import config
+import json
 
 # Set cache directory for datasets
 config.HF_DATASETS_CACHE = "../hf_cache"
@@ -36,16 +37,20 @@ from_checkpoint = False
 
 run_config = {}
 today_dir = args.name
-train_ds_num = 160000
-epochs = 1
-test_ds_num = 2000
+eval_steps = 1000
+save_steps = 2000  # Commented out - using eval steps
+val_ds_num = 2000
 metric_ds_num = 600
-similarity_threshold = 0.1
+train_ds_num = 160000
+
+epochs = 4
+similarity_threshold = 0.16
 think_mode = False
 enhance_mode = False
-eval_steps = 1000
-save_steps = 2000
-lora_rank = 16
+text_enhance_mode = True  # New text enhance mode
+lora_rank = 32
+early_stopping_patience = 10000  # Early stopping after 10000 steps without improvement
+ 
 
 if (not args.no_log):
     # Create parent directories if needed
@@ -53,8 +58,24 @@ if (not args.no_log):
 
     # save_config = 
 
+    config_save = {
+        'today_dir': today_dir,
+        'train_ds_num': train_ds_num,
+        'epochs': epochs,
+        'similarity_threshold': similarity_threshold,
+        "think_mode": think_mode,
+        "enhance_mode" : enhance_mode,
+        "text_enhance_mode": text_enhance_mode,
+        "lora_rank" : lora_rank,
+        "early_stopping_patience": early_stopping_patience
+    }
+
+    with open('tinyllava-lora/'+today_dir+"/config.json", "w") as f:
+        json.dump(config_save, f, indent=4) 
+
     log_file = open('tinyllava-lora/'+today_dir+"/printout.txt", "a")
     sys.stdout = Tee(sys.__stdout__, log_file)
+
 
 if (from_checkpoint):
     # disabled for now
@@ -75,8 +96,7 @@ else:
     model = CustomLlavaForConditionalGeneration.from_pretrained(
         model_id,
         torch_dtype=torch.float16,
-        device_map="cuda",
-        # token_mixer_class = EnhancedTokenMixer
+        device_map="cuda"
     )
 
     processor = AutoProcessor.from_pretrained(model_id)
@@ -89,6 +109,7 @@ else:
 model.token_mixer.similarity_threshold = similarity_threshold
 model.token_mixer.think_mode = think_mode
 model.token_mixer.enhance_mode = enhance_mode
+model.token_mixer.text_enhance_mode = text_enhance_mode
 
 #########################################################
 
@@ -128,7 +149,7 @@ model.config.image_token_index = processor.tokenizer.convert_tokens_to_ids("<ima
 # split_ratio = 0.98
 # metric_test_data_percetage = 0.4
 
-# train_ds_num, test_ds_num, metric_ds_num = calculate_dataset_sizes(dataset_size, split_ratio, metric_test_data_percetage)
+# train_ds_num, val_ds_num, metric_ds_num = calculate_dataset_sizes(dataset_size, split_ratio, metric_test_data_percetage)
 
 seed = 126
 
@@ -136,13 +157,13 @@ train_ds_iter = load_dataset(
         "liuhaotian/LLaVA-Instruct-150K",
         split="train",
         streaming=True
-    ).shuffle(seed=seed, buffer_size=1000).skip(max(test_ds_num,metric_ds_num) ).take(train_ds_num)
+    ).shuffle(seed=seed, buffer_size=1000).skip(max(val_ds_num,metric_ds_num) ).take(train_ds_num)
 
-test_ds_iter = load_dataset(
+val_ds_iter = load_dataset(
         "liuhaotian/LLaVA-Instruct-150K",
         split="train",
         streaming=True
-    ).shuffle(seed=seed, buffer_size=1000).take(test_ds_num)
+    ).shuffle(seed=seed, buffer_size=1000).take(val_ds_num)
 
 metric_ds_iter = load_dataset(
         "liuhaotian/LLaVA-Instruct-150K",
@@ -157,8 +178,8 @@ train_data = load_llava_instruct_150k_local(
     image_dir = "../coco/train2017/"
 )
 
-test_data = load_llava_instruct_150k_local(
-    test_ds_iter,
+val_data = load_llava_instruct_150k_local(
+    val_ds_iter,
     processor=processor,
     num_samples_to_show=2,
     image_dir = "../coco/train2017/"
@@ -167,7 +188,7 @@ test_data = load_llava_instruct_150k_local(
 
 print("dataset loaded")
 print("train_data:", len(train_data))
-print("test_data:", len(test_data))
+print("val_data:", len(val_data))
 print("***********************************************\n\n")
 
 
@@ -187,16 +208,16 @@ print(f"Example BLEU Score: {nltk_bleu:.4f}, Should be ~0.2727")
 
 
 
-# test running validation BLEU
-torch.cuda.empty_cache()
-bleu_score = compute_bleu(
-    model=model,
-    processor=processor,
-    val_data=metric_ds_iter,
-    max_new_tokens=128,
-    do_sample=False
-)
-print(f"Test Sample BLEU Score: {bleu_score:.4f}")
+# # test running validation BLEU
+# torch.cuda.empty_cache()
+# bleu_score = compute_bleu(
+#     model=model,
+#     processor=processor,
+#     val_data=metric_ds_iter,
+#     max_new_tokens=128,
+#     do_sample=False
+# )
+# print(f"Test Sample BLEU Score: {bleu_score:.4f}")
 
 
 
@@ -218,44 +239,153 @@ training_args = TrainingArguments(
     fp16=True,
     bf16=False,
     logging_steps=1000,
-    save_steps=save_steps,
-    save_total_limit=None,
+    save_steps=save_steps,  # Save checkpoint every eval_steps
+    save_total_limit=None,  
     report_to="none",
     remove_unused_columns=False,
-    # eval_strategy="epoch",  # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
     eval_strategy="steps",
     eval_steps=eval_steps,
-    per_device_eval_batch_size=1, # Evaluate at the end of each epoch, COMMENT if you don't want to validate or want to see the loss curve
+    per_device_eval_batch_size=1,
     weight_decay=1e-3,
 )
 
-# Create collator with tokenizer’s pad token ID
+# Create collator with tokenizer's pad token ID
 collator = CustomDataCollator(pad_token_id=processor.tokenizer.pad_token_id)
 
-
+# Create the best checkpoint tracker
+best_checkpoint_tracker = BestCheckpointTracker(early_stopping_patience=early_stopping_patience)
 
 trainer = CustomTrainer(
     model=model,
     args=training_args,
     train_dataset=train_data,
-    eval_dataset=test_data,  # Use a subset of training data for evaluation (or replace with val_data)
+    eval_dataset=val_data,  # Use a subset of training data for evaluation (or replace with val_data)
     data_collator=collator,
     val_data=metric_ds_iter,  # Pass the validation dataset
     processor=processor,  # Pass the processor
+    callbacks=[best_checkpoint_tracker],  # Add the tracker callback
 )
 
-print("*************Start Trainning*************")
+print("*************Start Training*************")
+print(f"Evaluation every {eval_steps} steps")
+print(f"💾 Saving checkpoints every {eval_steps} steps")
+print(f"📊 Tracking best checkpoint during training")
+print(f"⏱️ Early stopping patience: {early_stopping_patience} steps")
+
 # Train the model
 trainer.train()
 
-peft_path = "tinyllava-lora/" + today_dir
-trainer.save_model(peft_path)          # LoRA adapters only
+# Get the best checkpoint info from the tracker
+best_checkpoint_info = best_checkpoint_tracker.get_best_checkpoint_info()
+best_checkpoint_step = best_checkpoint_info['best_checkpoint_step']
+
+if best_checkpoint_step is None:
+    print("⚠️ No best checkpoint found, using the last checkpoint")
+    peft_path = "tinyllava-lora/" + today_dir
+else:
+    print(f"✅ Best checkpoint found at step {best_checkpoint_step}")
+    peft_path = f"tinyllava-lora/{today_dir}/checkpoint-{best_checkpoint_step}"
+
+# Load the best checkpoint using PEFT's proper loading method
+print(f"🔄 Loading best checkpoint from: {peft_path}")
+checkpoint_loaded = False
+
+
+# Check if the checkpoint path exists and contains PEFT files
+if os.path.exists(peft_path) and os.path.exists(os.path.join(peft_path, "adapter_config.json")):
+    # Load PEFT config to get base model name
+    peft_config = PeftConfig.from_pretrained(peft_path)
+    base_model_name_or_path = peft_config.base_model_name_or_path
+    
+    print(f"📋 PEFT config loaded from: {peft_path}")
+    print(f"🏗️  Base model: {base_model_name_or_path}")
+    
+    # Load base model
+    base_model = CustomLlavaForConditionalGeneration.from_pretrained(
+        base_model_name_or_path,
+        torch_dtype=torch.float16,
+        device_map="cuda"
+    )
+    base_model.set_token_mixer_processor(processor)
+    
+    # Load LoRA adapters using PEFT's proper method
+    best_model = PeftModel.from_pretrained(base_model, peft_path)
+    best_model.config.is_encoder_decoder = False
+    best_model.config.image_token_index = processor.tokenizer.convert_tokens_to_ids("<image>")
+    
+    print(f"✅ Successfully loaded best checkpoint using PEFT: {peft_path}")
+    checkpoint_loaded = True
+    
+else:
+    print(f"❌ PEFT checkpoint not found at: {peft_path}")
+    print(f"📁 Available files in {peft_path}:")
+    if os.path.exists(peft_path):
+        for file in os.listdir(peft_path):
+            print(f"   - {file}")
+    else:
+        print(f"❌ Directory does not exist: {peft_path}")
+            
+
+
+if not checkpoint_loaded:
+    print("⚠️ No checkpoint loaded - using current model state for merging")
+    best_model = model
 
 # merge LoRA into the base weights for standalone inference
-merged_model = model.merge_and_unload()
-merged_path  = "tinyllava-lora/"+today_dir+"/merged"
+print("🔗 Merging LoRA weights into base model...")
+merged_model = best_model.merge_and_unload()
+merged_path = "tinyllava-lora/"+today_dir+"/merged"
 merged_model.save_pretrained(merged_path)
 processor.save_pretrained(merged_path)
 
-print("🚀 All done – fine‑tuned Tiny‑LLaVA saved to:", merged_path)
+# Delete all checkpoints except the best one to save disk space
+print("🗑️ Cleaning up checkpoints...")
+checkpoint_dir = f"tinyllava-lora/{today_dir}"
+# if os.path.exists(checkpoint_dir) and best_checkpoint_step is not None:
+#     best_checkpoint_name = f"checkpoint-{best_checkpoint_step}"
+#     best_checkpoint_path = os.path.join(checkpoint_dir, best_checkpoint_name)
+    
+#     # Safety check: make sure the best checkpoint exists before deleting others
+#     if not os.path.exists(best_checkpoint_path):
+#         print(f"⚠️ Warning: Best checkpoint {best_checkpoint_name} not found, skipping cleanup")
+#     else:
+#         deleted_count = 0
+#         total_deleted_size = 0
+        
+#         for item in os.listdir(checkpoint_dir):
+#             item_path = os.path.join(checkpoint_dir, item)
+#             if item.startswith("checkpoint-") and os.path.isdir(item_path):
+#                 if item != best_checkpoint_name:
+#                     # Calculate size before deleting
+#                     import shutil
+#                     size = sum(f.stat().st_size for f in os.scandir(item_path) if f.is_file())
+#                     total_deleted_size += size
+                    
+#                     print(f"   Deleting: {item} ({size / 1024 / 1024:.1f} MB)")
+#                     shutil.rmtree(item_path)
+#                     deleted_count += 1
+#                 else:
+#                     print(f"   Keeping: {item} (best checkpoint)")
+        
+        
+#         print(f"✅ Checkpoint cleanup completed - deleted {deleted_count} checkpoints")
+#         print(f"💾 Freed up {total_deleted_size / 1024 / 1024:.1f} MB of disk space")
+# else:
+#     print("⚠️ No checkpoints to clean up or best checkpoint not found")
+
+print(f"🚀 All done – fine‑tuned Tiny‑LLaVA saved to: {merged_path}")
+print(f"📊 Best evaluation loss achieved: {best_checkpoint_info['best_eval_loss']:.4f} at step {best_checkpoint_step}")
+
+# Print training summary
+print("\n" + "="*60)
+print("🎯 TRAINING SUMMARY")
+print("="*60)
+print(f"📁 Output directory: {today_dir}")
+print(f"🏆 Best evaluation loss: {best_checkpoint_info['best_eval_loss']:.4f}")
+print(f"📍 Best loss at step: {best_checkpoint_step}")
+print(f"📊 Evaluation frequency: {eval_steps} steps")
+print(f"⏱️ Early stopping patience: {early_stopping_patience} steps")
+print(f"💾 Best checkpoint: {peft_path}")
+print(f"🔗 Merged model: {merged_path}")
+print("="*60)
 

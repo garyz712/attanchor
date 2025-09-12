@@ -22,7 +22,56 @@ from IPython.display import display
 from datasets import load_dataset
 import nltk
 import re
+import json
+from transformers import TrainerCallback
 nltk.download('punkt')
+
+class BestCheckpointTracker(TrainerCallback):
+    """Callback to track the best checkpoint based on evaluation loss without saving during evaluation."""
+    
+    def __init__(self, early_stopping_patience=None):
+        self.best_eval_loss = float('inf')
+        self.best_checkpoint_step = None
+        self.eval_losses = []  # Track all evaluation losses for debugging
+        self.early_stopping_patience = early_stopping_patience
+        self.steps_since_improvement = 0
+        
+    def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+        """Called after evaluation to track the best loss."""
+        if metrics is None:
+            return
+            
+        current_eval_loss = metrics.get("eval_loss", float('inf'))
+        self.eval_losses.append((state.global_step, current_eval_loss))
+        
+        # Check if this is the best loss so far
+        if current_eval_loss < self.best_eval_loss:
+            improvement = self.best_eval_loss - current_eval_loss
+            self.best_eval_loss = current_eval_loss
+            self.best_checkpoint_step = state.global_step
+            self.steps_since_improvement = 0  # Reset counter
+            
+            print(f"🎉 New best evaluation loss: {current_eval_loss:.4f} at step {state.global_step}")
+            print(f"📈 Improvement: {improvement:.4f}")
+            print(f"💾 Best checkpoint will be: checkpoint-{state.global_step}")
+        else:
+            self.steps_since_improvement += args.eval_steps
+            print(f"📊 Current loss: {current_eval_loss:.4f} (best: {self.best_eval_loss:.4f} at step {self.best_checkpoint_step})")
+            print(f"📉 No improvement for {self.steps_since_improvement} steps")
+            
+            # Check for early stopping (only if early_stopping_patience is set)
+            if self.early_stopping_patience is not None and self.steps_since_improvement >= self.early_stopping_patience:
+                print(f"🛑 Early stopping triggered! No improvement for {self.early_stopping_patience} steps.")
+                print(f"🏆 Best loss achieved: {self.best_eval_loss:.4f} at step {self.best_checkpoint_step}")
+                control.should_training_stop = True  # Signal to stop training
+    
+    def get_best_checkpoint_info(self):
+        """Return information about the best checkpoint."""
+        return {
+            'best_eval_loss': self.best_eval_loss,
+            'best_checkpoint_step': self.best_checkpoint_step,
+            'eval_losses': self.eval_losses
+        }
 
 class Tee:
     def __init__(self, *streams):
@@ -42,9 +91,10 @@ class Tee:
 class CosMixer(nn.Module):
     def __init__(self):
         super().__init__()
-        self.similarity_threshold = 0.1
-        self.think_mode = False # if think mode is on, the padding tokens are used as pause tokens during training to encourage thinking
-        self.enhance_mode = False # if enhance mode is on, the image tokens are copied instead of being moved to the similar text tokens
+        self.similarity_threshold = None
+        self.think_mode = None # if think mode is on, the padding tokens are used as pause tokens during training to encourage thinking
+        self.enhance_mode = None # if enhance mode is on, the image tokens are copied instead of being moved to the similar text tokens
+        self.text_enhance_mode = None # if text enhance mode is on, text tokens are copied next to similar image tokens
 
     def forward(
         self,
@@ -88,7 +138,7 @@ class CosMixer(nn.Module):
 
             # 2. Get vision features
             img_hidden = vision_tower(pixel_values, output_hidden_states=True).hidden_states[-2][:, 1:, :]  # [batch, num_patches, vision_hidden_size]
-            img_embeds = projector(img_hidden).to(dtype=txt_embeds.dtype)  # [batch, num_patches, hidden_size]
+            img_embeds1 = projector(img_hidden).to(dtype=txt_embeds.dtype)  # [batch, num_patches, hidden_size]
 
             # 3. Get image token ID
             image_token_id = tokenizer.convert_tokens_to_ids("<image>")
@@ -99,17 +149,20 @@ class CosMixer(nn.Module):
             n_image_tokens = (input_ids == image_token_id).sum()
 
             # 5. Validate number of image tokens against image features
-            n_image_features = img_embeds.view(-1).shape[0]  # Total features across batch
-            if n_image_tokens * img_embeds.shape[-1] != n_image_features:
+            n_image_features = img_embeds1.view(-1).shape[0]  # Total features across batch
+            if n_image_tokens * img_embeds1.shape[-1] != n_image_features:
                 raise ValueError(
                     f"Image features and image tokens do not match: tokens: {n_image_tokens}, features: {n_image_features // img_embeds.shape[-1]}"
                 )
 
             # 6. Flatten image features to match token positions
-            img_embeds_flat = img_embeds.view(-1, img_embeds.shape[-1])  # [batch * num_patches, hidden_size]
+            img_embeds_flat = img_embeds1.view(-1, img_embeds1.shape[-1])  # [batch * num_patches, hidden_size]
 
             # 7. Replace image tokens with image features
             inputs_embeds = txt_embeds.masked_scatter(special_image_mask, img_embeds_flat)
+            
+            #comparison = torch.all(img_embeds1 == inputs_embeds[:, 1:577])
+            #print("Very Beginning!!!! img_embeds == inputs_embeds[:, 1:577]", comparison)
 
             # 8. Keep attention mask and labels unchanged
             new_attention_mask = attention_mask
@@ -117,21 +170,38 @@ class CosMixer(nn.Module):
             #print(inputs_embeds.shape)
             return inputs_embeds, new_attention_mask, new_labels
 
+            
+
         bsz = input_ids.size(0)
 
         # ---------- 1. Obtain 2048-D image patch embeddings (dtype matches LM) ----------
         img_hidden = vision_tower(pixel_values, output_hidden_states=True).hidden_states[-2][:, 1:, :]  # [batch, num_patches, vision_hidden_size]
         img_embeds = projector(img_hidden).to(dtype=language_model_embedding.weight.dtype)  # [B, 576, 2048]
 
+        # img_embeds = img_embeds1 # Use pre-computed image embeddings for DEBUG!!!
+        # print("beginning: img_embeds shape:", img_embeds.shape)
+        # print("beginning: inputs_embeds shape:", inputs_embeds.shape)
+        # # Compare first batch element
+        # # Debug: Check if embeddings are identical
+        # comparison = torch.all(img_embeds == img_embeds1)
+        # print("beginning: img_embeds == img_embeds1", comparison)
+        
+        # if not comparison:            
+        #     # Check max difference
+        #     diff = torch.abs(img_embeds - img_embeds1)
+        #     print("Max absolute difference:", diff.max().item())
+        #     print("Mean absolute difference:", diff.mean().item())
+
+
         reordered_seqs, reordered_atts, reordered_labs = [], [], []
 
         # Pre-compute id of the image sentinel once
         image_token_id = tokenizer.convert_tokens_to_ids("<image>")
-        # Pre-compute id of the ASSISTANT separator once (last token of the string)
+        # Pre-compute id of the ASSISTANT separator once (For Inference Only)
         sep_id = tokenizer("ASSISTANT:", add_special_tokens=False).input_ids[-1]
         # print("image_token_id: ", image_token_id)
         # print("sep_id: ", tokenizer("ASSISTANT:", add_special_tokens=False).input_ids)
-
+        
         for b in range(bsz):
             #print(input_ids[b])
             # ---------- 2. Prompt mask (TRAIN vs INFER) ----------
@@ -175,25 +245,52 @@ class CosMixer(nn.Module):
                     img_embeds[b].unsqueeze(0),  # [1, 576, 2048]
                     dim=2,
                 )  # [T, 576]
-                #print("cosine similarity scores:",sim)
-                assign = sim.argmax(dim=0)  # [576]
-                max_sim = sim.max(dim=0).values  # [576]
-                #print("Max cosine similarity scores:",max(max_sim))
-                groups = [[] for _ in range(txt_embeds.size(0))]
-                if self.enhance_mode:
-                    # Keep all image tokens in their original position
-                    unmoved_images = img_embeds[b]  # [576, 2048]
-                else:
+               
+                
+                if self.text_enhance_mode:
+                    # Text enhance mode: copy text tokens next to similar image tokens
+                    # For text enhance: find which image is most similar to each text token
+                    assign = sim.argmax(dim=1)  # [T] - which image is most similar to each text token
+                    max_sim = sim.max(dim=1).values  # [T] - max similarity for each text token
+                    #print("Max cosine similarity scores:",max(max_sim))
+                    
                     unmoved_images = []
-                for img_idx, (txt_idx, sim_score) in enumerate(zip(assign, max_sim)):
-                    if sim_score >= self.similarity_threshold:
-                        groups[txt_idx].append(img_embeds[b, img_idx])
-                    elif not self.enhance_mode:
-                        unmoved_images.append(img_embeds[b, img_idx])
-                if not self.enhance_mode:
-                    unmoved_images = torch.stack(unmoved_images) if unmoved_images else torch.tensor([], device=input_ids.device, dtype=img_embeds.dtype)
-                num_txt = txt_embeds.size(0)
-                txt_labels = torch.full((num_txt,), -100, dtype=torch.long, device=input_ids.device)
+                    text_groups = [[] for _ in range(img_embeds[b].size(0))]  # Groups for text tokens per image
+                    
+                    for txt_idx, (img_idx, sim_score) in enumerate(zip(assign, max_sim)):
+                        if sim_score >= self.similarity_threshold:
+                            # Copy text token next to image token
+                            text_groups[img_idx].append(txt_embeds[txt_idx])
+                            #print("text enhanced tokens:",txt_idx)
+                    
+                    # All image tokens stay in original position
+                    unmoved_images = img_embeds[b]
+                    num_txt = txt_embeds.size(0)
+                    txt_labels = torch.full((num_txt,), -100, dtype=torch.long, device=input_ids.device)
+                else:
+                    # Original logic for enhance_mode and reordering
+                    #print("cosine similarity scores:",sim)
+                    assign = sim.argmax(dim=0)  # [576]
+                    max_sim = sim.max(dim=0).values  # [576]
+                    #print("Max cosine similarity scores:",max(max_sim))
+                    
+                    groups = [[] for _ in range(txt_embeds.size(0))]
+                    if self.enhance_mode:
+                        # Keep all image tokens in their original position
+                        unmoved_images = img_embeds[b]  # [576, 2048]
+                        # print("unmoved_images == inputs_embeds[b][1:577]", unmoved_images == inputs_embeds[b][1:577])
+                        # print("unmoved_images == inputs_embeds[b][1:577]",torch.all(unmoved_images == inputs_embeds[b][1:577]))
+                    else:
+                        unmoved_images = []
+                    for img_idx, (txt_idx, sim_score) in enumerate(zip(assign, max_sim)):
+                        if sim_score >= self.similarity_threshold:
+                            groups[txt_idx].append(img_embeds[b, img_idx])
+                        elif not self.enhance_mode:
+                            unmoved_images.append(img_embeds[b, img_idx])
+                    if not self.enhance_mode:
+                        unmoved_images = torch.stack(unmoved_images) if unmoved_images else torch.tensor([], device=input_ids.device, dtype=img_embeds.dtype)
+                    num_txt = txt_embeds.size(0)
+                    txt_labels = torch.full((num_txt,), -100, dtype=torch.long, device=input_ids.device)
 
             reordered, lab = [], []
 
@@ -205,31 +302,60 @@ class CosMixer(nn.Module):
                 bos_embed = language_model_embedding(torch.tensor([bos_token_id], device=input_ids.device)).squeeze(0)  # [2048]
                 reordered.append(bos_embed)
                 lab.append(-100)
+     
 
-            # Add unassigned or the original image tokens at the start
-            if unmoved_images.numel() > 0:
-                reordered.extend(unmoved_images)
-                lab.extend([-100] * len(unmoved_images))
-
-            # Add space token (if present)
-            space_token_id = 29871  # space token
-            if (prompt_ids == space_token_id).any():
-                reordered.append(language_model_embedding(torch.tensor([space_token_id], device=input_ids.device)).squeeze(0))
-                lab.append(-100)
-
-            #print("reordered", reordered)
-            #print("reordered", language_model_embedding(torch.tensor([input_ids[b][0]], device=input_ids.device) ) == reordered[0])
-            #print("reordered", language_model_embedding(torch.tensor([input_ids[b][577] ], device=input_ids.device) ) == reordered[577])
-
+            
             # Add grouped image tokens (or copies) and text tokens
-            for t_idx in range(num_txt):
-                # Add moved or copied image tokens for this text token
-                if groups[t_idx]:  # Only add if there are image tokens assigned
-                    reordered.extend(groups[t_idx])
-                    lab.extend([-100] * len(groups[t_idx]))
-                if t_idx < len(txt_embeds):
+            if self.text_enhance_mode:
+                # Text enhance mode: add image tokens with their copied text tokens
+                for img_idx in range(len(unmoved_images)):
+                    # Add image token
+                    reordered.append(unmoved_images[img_idx])
+                    lab.append(-100)
+                    # Add copied text tokens next to this image token
+                    if text_groups[img_idx]:
+                        reordered.extend(text_groups[img_idx])
+                        lab.extend([-100] * len(text_groups[img_idx]))
+
+                # Add space token (if present)
+                space_token_id = 29871  # space token
+                if (prompt_ids == space_token_id).any():
+                    reordered.append(language_model_embedding(torch.tensor([space_token_id], device=input_ids.device)).squeeze(0))
+                    lab.append(-100)
+
+                # Add prompt text tokens at the end
+                for t_idx in range(num_txt):
                     reordered.append(txt_embeds[t_idx])
                     lab.append(txt_labels[t_idx])
+            else:
+                # Add unassigned or the original image tokens at the start
+                if unmoved_images.numel() > 0:
+                    reordered.extend(unmoved_images)
+                    # Convert list to tensor for comparison
+                    #reordered_tensor = torch.stack(reordered) if reordered else torch.tensor([], device=input_ids.device)
+                    #print("reordered == inputs_embeds[b][:577]", torch.all(reordered_tensor == inputs_embeds[b][:len(reordered_tensor)]))
+                    lab.extend([-100] * len(unmoved_images))
+
+                # Add space token (if present)
+                space_token_id = 29871  # space token
+                if (prompt_ids == space_token_id).any():
+                    reordered.append(language_model_embedding(torch.tensor([space_token_id], device=input_ids.device)).squeeze(0))
+                    lab.append(-100)
+
+                #print("reordered", reordered)
+                #print("reordered", language_model_embedding(torch.tensor([input_ids[b][0]], device=input_ids.device) ) == reordered[0])
+                #print("reordered", language_model_embedding(torch.tensor([input_ids[b][577] ], device=input_ids.device) ) == reordered[577])
+
+
+                # Original logic for enhance_mode and reordering
+                for t_idx in range(num_txt):
+                    # Add moved or copied image tokens for this text token
+                    if groups[t_idx]:  # Only add if there are image tokens assigned
+                        reordered.extend(groups[t_idx])
+                        lab.extend([-100] * len(groups[t_idx]))
+                    if t_idx < len(txt_embeds):
+                        reordered.append(txt_embeds[t_idx])
+                        lab.append(txt_labels[t_idx])
 
             if labels is not None:  # Training: add answer tokens
                 reordered.extend(language_model_embedding(input_ids[b])[resp_mask])
@@ -264,6 +390,20 @@ class CosMixer(nn.Module):
                 if labels is not None:
                     pad_lab[b, :lab.size(0)] = lab
 
+        # torch.set_printoptions(threshold=10000)
+        # # Per-token equality: True only if all hidden dims match for that token
+        # token_equal = (pad_seq == inputs_embeds).all(dim=2)
+        # #print("per-token equal (bsz x seq_len):", token_equal)
+        # print("all tokens equal:", bool(token_equal.all().item()))
+        # print("pad_seq==inputs_embeds",torch.all(pad_seq == inputs_embeds))
+        # mismatched = (~token_equal).nonzero(as_tuple=False)
+        # #if mismatched.numel() > 0:
+        #     #print("mismatched token coords:", mismatched.tolist())
+        # print("pad_att shape, new_attention_mask shape",pad_att.shape, new_attention_mask.shape)
+        # print("pad_att==new_attention_mask",torch.all(pad_att == new_attention_mask))
+        # print("pad_lab shape, new_labels shape",pad_lab.shape,new_labels.shape)
+        # print("pad_lab==new_labels",torch.all(pad_lab == new_labels))
+
         return pad_seq, pad_att, pad_lab
 
 
@@ -296,14 +436,38 @@ class CustomLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         super().__init__(config)
         self.token_mixer = token_mixer_class()
         self.processor = None
+
+        # print("initializing CustomLlavaForConditionalGeneration")
+        # print("*"*100)
+    
+    def load_token_mixer_config(self, path, message = True):
+        if os.path.isdir(path):
+            json_path = os.path.join(path, "config.json")
+        else:
+            json_path = path
+
+        if not os.path.isfile(json_path):
+            print('!'*20, f"\nCustomLlavaForConditionalGeneration load fail load_token_mixer_config: file not found: {json_path}")
+            return 
+
+        with open(json_path, "r", encoding="utf-8") as f:
+            config_dict = json.load(f)
+            self.token_mixer.similarity_threshold = config_dict['similarity_threshold']
+            self.token_mixer.think_mode = config_dict['think_mode']
+            self.token_mixer.enhance_mode = config_dict['enhance_mode']
+            self.token_mixer.text_enhance_mode = config_dict.get('text_enhance_mode', False)
+        
+        if message:
+            print(f"CustomLlavaForConditionalGeneration loaded with thres={self.token_mixer.similarity_threshold}",
+                f", think_mode={self.token_mixer.think_mode}",
+                f", enhance_mode={self.token_mixer.enhance_mode}",
+                f", text_enhance_mode={self.token_mixer.text_enhance_mode}")
     
     def set_token_mixer_processor(self, processor):
         self.processor = processor
 
-
-    def forward(self, input_ids=None, pixel_values=None, attention_mask=None, labels=None, inputs_embeds=None, **kwargs):
-        if inputs_embeds is not None:
-            # If inputs_embeds is provided (e.g., from autoregressive validation loop), use it directly
+    def forward(self, input_ids=None, pixel_values=None, attention_mask=None, labels=None, inputs_embeds=None, processor=None, **kwargs):
+        if inputs_embeds is not None: # for testing: inputs_embeds is given
             filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ["input_ids", "pixel_values", "inputs_embeds", "labels"]}
             return super().forward(
                 inputs_embeds=inputs_embeds,
@@ -311,20 +475,34 @@ class CustomLlavaForConditionalGeneration(LlavaForConditionalGeneration):
                 labels=labels,
                 **filtered_kwargs
             )
-        else:
-            # Otherwise, compute inputs_embeds using TokenMixer for Loss-only validation pass right after training
-            embedding_layer = self.get_input_embeddings()
-            inputs_embeds, new_attention_mask, new_labels = self.token_mixer(
-                pixel_values, input_ids, attention_mask, labels,
-                self.processor.tokenizer, embedding_layer, self.vision_tower, self.multi_modal_projector
-            )
-            filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ["input_ids", "pixel_values", "inputs_embeds", "labels"]}
-            return super().forward(
-                inputs_embeds=inputs_embeds,
-                attention_mask=new_attention_mask,
-                labels=new_labels,
-                **filtered_kwargs
-            )
+        else: #for training mixer: inputs_embeds is not given/ for text-only prompt testing: 
+            if pixel_values is None:
+                filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ["input_ids", "pixel_values", "inputs_embeds", "labels"]}
+                #print(f"input_ids shape (text-only): {input_ids.shape}")
+                outputs = super().forward(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    **filtered_kwargs
+                )
+                if outputs.logits.dim() > 3:
+                    outputs.logits = outputs.logits.squeeze(1)
+                #print(f"logits shape (text-only): {outputs.logits.shape}")
+                return outputs
+
+            else:
+                embedding_layer = self.get_input_embeddings()
+                inputs_embeds, new_attention_mask, new_labels = self.token_mixer(
+                    pixel_values, input_ids, attention_mask, labels,
+                    self.processor.tokenizer, embedding_layer, self.vision_tower, self.multi_modal_projector
+                )
+                filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ["input_ids", "pixel_values", "inputs_embeds", "labels"]}
+                return super().forward(
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=new_attention_mask,
+                    labels=new_labels,
+                    **filtered_kwargs
+                )
 
     def generate(
         self,
@@ -356,90 +534,97 @@ class CustomLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         """
         self.eval()  # Set model to evaluation mode
 
+        #print("pixel_values", pixel_values, flush=True)
+
         if pixel_values is None:
             # Handle text-only inputs by falling back to parent class
             gen_ids = super().generate(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
-                max_new_tokens=max_new_tokens,
-                do_sample=do_sample,
+                pixel_values=None,
+                max_new_tokens=max_new_tokens,           
+                do_sample=do_sample,            
                 temperature=temperature,
                 top_p=top_p,
                 **kwargs
             )
+
             # Return only the generated tokens (excluding input prompt)
             # Handle both single sample and batch cases
             if gen_ids.dim() == 2:  # Batch case
+                #print("input_ids.shape", input_ids.shape)
                 return gen_ids[:, input_ids.shape[1]:]
             else:  # Single sample case
+                #print("input_ids.shape", input_ids.shape)
                 return gen_ids[input_ids.shape[1]:]
 
-        # Process inputs using token_mixer
-        inputs_embeds, attention_mask, _ = self.token_mixer(
-            pixel_values=pixel_values,
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            labels=None,
-            tokenizer=processor.tokenizer,  # Ensure tokenizer is accessible
-            language_model_embedding=self.get_input_embeddings(),
-            vision_tower=self.vision_tower,
-            projector=self.multi_modal_projector,
-            llama_hidden_size=2048
-        )
+        else:
+            # Process inputs using token_mixer
+            inputs_embeds, attention_mask, _ = self.token_mixer(
+                pixel_values=pixel_values,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=None,
+                tokenizer=processor.tokenizer,  # Ensure tokenizer is accessible
+                language_model_embedding=self.get_input_embeddings(),
+                vision_tower=self.vision_tower,
+                projector=self.multi_modal_projector,
+                llama_hidden_size=2048
+            )
 
-        # Initialize generation
-        generated_tokens = []
-        current_embeds = inputs_embeds
-        current_attention_mask = attention_mask
-        past_key_values = None
+            # Initialize generation
+            generated_tokens = []
+            current_embeds = inputs_embeds
+            current_attention_mask = attention_mask
+            past_key_values = None
 
-        # Autoregressive generation loop
-        with torch.no_grad():
-            for step in range(max_new_tokens):
-                # Forward pass
-                outputs = self(
-                    inputs_embeds=current_embeds[:, -1:, :] if step > 0 else current_embeds,#prefill -> decode
-                    attention_mask=current_attention_mask,
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                    **kwargs
-                )
-                logits = outputs.logits
-                past_key_values = outputs.past_key_values
+            # Autoregressive generation loop
+            with torch.no_grad():
+                for step in range(max_new_tokens):
+                    # Forward pass
+                    outputs = self(
+                        inputs_embeds=current_embeds[:, -1:, :] if step > 0 else current_embeds,#prefill -> decode
+                        attention_mask=current_attention_mask,
+                        past_key_values=past_key_values,
+                        processor=processor,
+                        **kwargs
+                    )
+                    logits = outputs.logits
+                    past_key_values = outputs.past_key_values
 
-                # Get logits for the last token
-                next_token_logits = logits[:, -1, :]
+                    # Get logits for the last token
+                    next_token_logits = logits[:, -1, :]
 
-                # Sampling or greedy decoding
-                if do_sample:
-                    scaled_logits = next_token_logits / temperature
-                    probs = F.softmax(scaled_logits, dim=-1)
-                    sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                    sorted_indices_to_remove = cumulative_probs > top_p
-                    sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                    sorted_indices_to_remove[..., 0] = False
-                    probs[sorted_indices_to_remove] = 0
-                    probs = probs / probs.sum(dim=-1, keepdim=True)
-                    next_token = torch.multinomial(probs, num_samples=1)
-                else:
-                    next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+                    # Sampling or greedy decoding
+                    if do_sample:
+                        scaled_logits = next_token_logits / temperature
+                        probs = F.softmax(scaled_logits, dim=-1)
+                        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                        sorted_indices_to_remove = cumulative_probs > top_p
+                        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                        sorted_indices_to_remove[..., 0] = False
+                        probs[sorted_indices_to_remove] = 0
+                        probs = probs / probs.sum(dim=-1, keepdim=True)
+                        next_token = torch.multinomial(probs, num_samples=1)
+                    else:
+                        next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
 
-                # Append generated token
-                generated_tokens.append(next_token.item())
-                if next_token.item() == processor.tokenizer.eos_token_id:
-                    break
+                    # Append generated token
+                    generated_tokens.append(next_token.item())
+                    if next_token.item() == processor.tokenizer.eos_token_id:
+                        break
 
-                # Update inputs for next step
-                next_token_embed = self.get_input_embeddings()(next_token)
-                current_embeds = torch.cat([current_embeds, next_token_embed], dim=1)
-                current_attention_mask = torch.cat(
-                    [current_attention_mask, torch.ones_like(next_token, dtype=torch.long, device=self.device)],
-                    dim=1
-                )
+                    # Update inputs for next step
+                    next_token_embed = self.get_input_embeddings()(next_token)
+                    current_embeds = torch.cat([current_embeds, next_token_embed], dim=1)
+                    current_attention_mask = torch.cat(
+                        [current_attention_mask, torch.ones_like(next_token, dtype=torch.long, device=self.device)],
+                        dim=1
+                    )
 
-        # Return generated token IDs
-        return torch.tensor(generated_tokens, dtype=torch.long, device=self.device)
+            # Return generated token IDs
+            return torch.tensor(generated_tokens, dtype=torch.long, device=self.device)
 
         
 def pixel_values_to_pil(pixel_values, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]):
@@ -831,16 +1016,16 @@ class CustomTrainer(Trainer):
         metrics = super().evaluate(eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix)
 
         # Compute BLEU score on validation data
-        if self.val_data is not None:
-            bleu_score = compute_bleu(
-                model=self.model,
-                processor=self.processor,
-                val_data=self.val_data,
-                max_new_tokens=128,
-                do_sample=False
-            )
-            metrics[f"{metric_key_prefix}_bleu"] = bleu_score
-            self.log(metrics)
+        # if self.val_data is not None:
+        #     bleu_score = compute_bleu(
+        #         model=self.model,
+        #         processor=self.processor,
+        #         val_data=self.val_data,
+        #         max_new_tokens=128,
+        #         do_sample=False
+        #     )
+        #     metrics[f"{metric_key_prefix}_bleu"] = bleu_score
+        #     self.log(metrics)
 
         return metrics
 

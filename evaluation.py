@@ -26,7 +26,7 @@ from pycocoevalcap.spice.spice import Spice
 from pycocoevalcap.cider.cider import Cider
 from evaluate import load
 from rouge_score import rouge_scorer
-
+from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--name', help='name of trainning save dir of')
@@ -37,11 +37,13 @@ if args.name is None:
     exit()    
 
 today_dir = args.name
-metric_ds_num = 600
-similarity_threshold = 0.1
-think_mode = True
+metric_ds_num = 2000
+similarity_threshold = 0.08
+think_mode = False
 enhance_mode = False
+text_enhance_mode = True
 merged_path = "tinyllava-lora/"+today_dir+"/merged"
+max_new_tokens = 128
 
 
 result = {}
@@ -60,15 +62,45 @@ model.set_token_mixer_processor(processor)
 model.token_mixer.similarity_threshold = similarity_threshold
 model.token_mixer.think_mode = think_mode
 model.token_mixer.enhance_mode = enhance_mode
+model.token_mixer.text_enhance_mode = text_enhance_mode
 model.eval()
 
-seed = 4
+seed = 126 # very important to use the same seed as the training set
 metric_ds_iter = load_dataset(
         "liuhaotian/LLaVA-Instruct-150K",
         split="train",
         streaming=True
     ).shuffle(seed=seed, buffer_size=1000).take(metric_ds_num)
 
+print("###############################BLEU Score###############################")
+
+
+# Example BLEU calculation
+example_predictions = ["Cat is on mat"]
+example_references = [["The cat is sitting on the mat"]]
+example_predictions = [text.lower() for text in example_predictions]
+example_references = [[ref.lower() for ref in refs] for refs in example_references]
+nltk_bleu = sentence_bleu(
+    references=[ref[0].split() for ref in example_references],
+    hypothesis=example_predictions[0].split(),
+    weights=(0.5, 0.5),
+    smoothing_function=SmoothingFunction().method1
+)
+print(f"Example BLEU Score: {nltk_bleu:.4f}, Should be ~0.2727")
+
+
+# test running validation BLEU
+torch.cuda.empty_cache()
+bleu_score = compute_bleu(
+    model=model,
+    processor=processor,
+    val_data=metric_ds_iter,
+    max_new_tokens=128,
+    do_sample=False
+)
+print(f"Validation BLEUScore after LORA fine tuning {bleu_score:.4f}")
+
+result['bleu_score'] = bleu_score
 
 print("###############################BERT Score###############################")
 # Example BERTScore calculation
@@ -83,7 +115,7 @@ bertscore = compute_bertscore(
     model=model,
     processor=processor,
     val_data=metric_ds_iter,
-    max_new_tokens=64,
+    max_new_tokens=max_new_tokens,
     do_sample=False
 )
 print(f"Validation BERTScore after LORA fine tuning: {bertscore:.4f}\n")
@@ -104,7 +136,7 @@ meteor_score = compute_meteor(
     model=model,
     processor=processor,
     val_data=metric_ds_iter,
-    max_new_tokens=64,
+    max_new_tokens=max_new_tokens,
     do_sample=False
 )
 print(f"Validation METEOR after LORA fine tuning: {meteor_score:.4f}\n")
@@ -128,7 +160,7 @@ cider_score = compute_cider(
     model=model,
     processor=processor,
     val_data=metric_ds_iter,
-    max_new_tokens=64,
+    max_new_tokens=max_new_tokens,
     do_sample=False
 )
 print(f"Validation CIDEr after LORA fine tuning: {cider_score:.4f}\n")
@@ -151,7 +183,7 @@ rouge_l_score = compute_rouge_l(
     model=model,
     processor=processor,
     val_data=metric_ds_iter,
-    max_new_tokens=64,
+    max_new_tokens=max_new_tokens,
     do_sample=False
 )
 print(f"Validation ROUGE-L after LORA fine tuning: {rouge_l_score:.4f}\n")
@@ -181,7 +213,7 @@ spice_score = compute_spice(
     model=model,
     processor=processor,
     val_data=spice_val_data,
-    max_new_tokens=64,
+    max_new_tokens=max_new_tokens,
     do_sample=False
 )
 print(f"Validation SPICE Score before LoRA fine-tuning: {spice_score:.4f}")
