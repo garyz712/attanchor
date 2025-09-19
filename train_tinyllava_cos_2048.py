@@ -44,7 +44,7 @@ metric_ds_num = 600
 train_ds_num = 160000
 
 epochs = 4
-similarity_threshold = 0.16
+similarity_threshold = 0.06
 think_mode = False
 enhance_mode = False
 text_enhance_mode = True  # New text enhance mode
