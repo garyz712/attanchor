@@ -38,7 +38,7 @@ if args.name is None:
 
 today_dir = args.name
 metric_ds_num = 2000
-similarity_threshold = 0.08
+similarity_threshold = 0.06
 think_mode = False
 enhance_mode = False
 text_enhance_mode = True
