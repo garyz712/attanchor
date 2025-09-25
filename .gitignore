@@ -1,0 +1,61 @@
+# Model directories and files
+tinyllava-lora/
+*.bin
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Environment files
+.env
+.venv
+env/
+venv/
+
+# Large data files
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+
+# Model outputs and checkpoints
+outputs/
+checkpoints/
+models/
+wandb/
+tensorboard_logs/

@@ -44,10 +44,10 @@ metric_ds_num = 600
 train_ds_num = 160000
 
 epochs = 4
-similarity_threshold = 0.06
-think_mode = False
-enhance_mode = False
-text_enhance_mode = True  # New text enhance mode
+similarity_threshold = 0.12
+think_mode = True
+enhance_mode = True
+text_enhance_mode = False  # New text enhance mode
 lora_rank = 32
 early_stopping_patience = 10000  # Early stopping after 10000 steps without improvement
  

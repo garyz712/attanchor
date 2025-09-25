@@ -1,0 +1,61 @@
+EVALUATION METRICS SUMMARY
+============================
+
+1. CATEGORY: ADVERSARIAL
+========================
+# samples: 3000
+number of valid answers: 2999
+TP (True Positives): 1184
+FP (False Positives): 268
+TN (True Negatives): 1231
+FN (False Negatives): 316
+
+Accuracy: 0.8052684228076026
+Precision: 0.8154269972451791
+Recall: 0.7893333333333333
+F1 score: 0.8021680216802168
+Yes ratio: 0.484161387129043
+
+Additional values: 0.802, 0.805, 0.815, 0.789, 0.484
+
+2. CATEGORY: RANDOM
+===================
+# samples: 2910
+number of valid answers: 2909
+TP (True Positives): 1179
+FP (False Positives): 100
+TN (True Negatives): 1309
+FN (False Negatives): 321
+
+Accuracy: 0.8552767273977312
+Precision: 0.9218139171227522
+Recall: 0.786
+F1 score: 0.8485066570708889
+Yes ratio: 0.43966998968717774
+
+Additional values: 0.849, 0.855, 0.922, 0.786, 0.440
+
+3. CATEGORY: POPULAR
+====================
+# samples: 3000
+number of valid answers: 2999
+TP (True Positives): 1179
+FP (False Positives): 175
+TN (True Negatives): 1324
+FN (False Negatives): 321
+
+Accuracy: 0.8346115371790597
+Precision: 0.8707533234859675
+Recall: 0.786
+F1 score: 0.826208829712684
+Yes ratio: 0.4514838279426476
+
+Additional values: 0.826, 0.835, 0.871, 0.786, 0.451
+
+SUMMARY
+=======
+- Best overall performance: RANDOM category (Accuracy: 85.5%)
+- Most challenging: ADVERSARIAL category (Accuracy: 80.5%)
+- Consistent recall across all categories: 78.6%
+- Yes ratio varies from 43.9% to 48.4%
+
